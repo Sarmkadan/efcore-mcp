@@ -117,7 +117,7 @@ public sealed class EntityQueryExecutor(IDbContextProvider contextProvider, IMod
     /// <param name="value">The property value read from the entity, or null for a SQL NULL.</param>
     /// <param name="providerName">Database provider name passed through to <see cref="ValueSerializer"/>.</param>
     /// <returns>The serialized value, or null when <paramref name="value"/> is null.</returns>
-    private static string? SerializeCell(object? value, string? providerName) =>
+    private static object? SerializeCell(object? value, string? providerName) =>
         value is null ? null : ValueSerializer.Serialize(value, providerName);
 
     /// <summary>
