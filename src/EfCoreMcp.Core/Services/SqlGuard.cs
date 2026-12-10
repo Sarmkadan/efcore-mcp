@@ -205,6 +205,18 @@ public static partial class SqlGuard
             }
         }
 
+        // Check every whole word against the forbidden list. \b...\b matches only complete words,
+        // so identifiers such as "updated_at" or "settings" are not rejected for containing a keyword.
+        foreach (Match token in Regex.Matches(statement, @"\b\w+\b"))
+        {
+            if (ForbiddenKeywords.Contains(token.Value))
+            {
+                return new QueryRejection(
+                    QueryRejectionCode.ForbiddenKeyword,
+                    string.Format(SqlGuardConstants.ForbiddenKeywordMessageTemplate, token.Value.ToLowerInvariant()));
+            }
+        }
+
         // Check for "into" keyword which creates a new table (write operation)
         // This check comes after write operation detection to ensure proper error codes
         if (statement.Contains(" into ", StringComparison.OrdinalIgnoreCase))
