@@ -62,6 +62,7 @@ public sealed class EntityQueryExecutor(IDbContextProvider contextProvider, IMod
         var skip = Math.Max(request.Skip, 0);
 
         await using var ctx = contextProvider.GetContext();
+        ctx.Database.SetCommandTimeout(request.Limits.TimeoutSeconds);
         var sw = Stopwatch.StartNew();
 
         try
@@ -85,7 +86,7 @@ public sealed class EntityQueryExecutor(IDbContextProvider contextProvider, IMod
         var providerName = ctx.Database.ProviderName;
             var rows = items
                 .Select(IReadOnlyList<object?> (item) => scalarProps
-                    .Select(p => ValueSerializer.Serialize(p.PropertyInfo?.GetValue(item) ?? p.FieldInfo?.GetValue(item), providerName))
+                    .Select(p => SerializeCell(p.PropertyInfo?.GetValue(item) ?? p.FieldInfo?.GetValue(item), providerName))
                     .ToList())
                 .ToList();
 
@@ -103,14 +104,21 @@ public sealed class EntityQueryExecutor(IDbContextProvider contextProvider, IMod
         catch (Exception ex) when (SqlQueryExecutor.IsTransientError(ex))
         {
             // Wrap transient errors after retry attempts
-            var sanitizedMessage = ConnectionStringSanitizer.SanitizeExceptionMessage(
-                $"Transient error occurred after {MaxRetryAttempts} retry attempts. Please try again.",
-                contextProvider.GetContextInfo().Database);
             throw new Exception(
-                $"{sanitizedMessage} Error: {SqlQueryExecutor.GetErrorMessage(ex)}",
+                $"Transient error occurred after {MaxRetryAttempts} retry attempts. " +
+                $"Please try again. Error: {SqlQueryExecutor.GetErrorMessage(ex)}",
                 ex);
         }
     }
+
+    /// <summary>
+    /// Serializes a scalar property value for a result row. Null stays null so callers can tell it apart from the string "null".
+    /// </summary>
+    /// <param name="value">The property value read from the entity, or null for a SQL NULL.</param>
+    /// <param name="providerName">Database provider name passed through to <see cref="ValueSerializer"/>.</param>
+    /// <returns>The serialized value, or null when <paramref name="value"/> is null.</returns>
+    private static string? SerializeCell(object? value, string? providerName) =>
+        value is null ? null : ValueSerializer.Serialize(value, providerName);
 
     /// <summary>
     /// Validates a filter expression against potential injection attacks and invalid property names.
@@ -338,16 +346,21 @@ public sealed class EntityQueryExecutor(IDbContextProvider contextProvider, IMod
     /// Counts entities with transient fault retry and cancellation support.
     /// </summary>
     /// <param name="entityName">Name of the entity to count</param>
+    /// <param name="timeoutSeconds">Command timeout in seconds, between <see cref="SqlQueryExecutor.MinTimeoutSeconds"/> and <see cref="SqlQueryExecutor.MaxTimeoutSeconds"/></param>
     /// <param name="ct">Cancellation token for cooperative cancellation</param>
     /// <returns>Count of entities</returns>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown when <paramref name="timeoutSeconds"/> is outside the allowed range</exception>
     /// <exception cref="OperationCanceledException">Thrown when the operation is cancelled</exception>
     /// <exception cref="TimeoutException">Thrown when the query exceeds the underlying timeout</exception>
     /// <exception cref="Exception">Thrown for errors after all retry attempts are exhausted</exception>
-    public async Task<long> CountAsync(string entityName, CancellationToken ct = default)
+    public async Task<long> CountAsync(string entityName, int timeoutSeconds = SqlQueryExecutor.DefaultTimeoutSeconds, CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(entityName);
+        ArgumentOutOfRangeException.ThrowIfLessThan(timeoutSeconds, SqlQueryExecutor.MinTimeoutSeconds);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(timeoutSeconds, SqlQueryExecutor.MaxTimeoutSeconds);
 
         await using var ctx = contextProvider.GetContext();
+        ctx.Database.SetCommandTimeout(timeoutSeconds);
 
         try
         {
@@ -371,11 +384,9 @@ public sealed class EntityQueryExecutor(IDbContextProvider contextProvider, IMod
         catch (Exception ex) when (SqlQueryExecutor.IsTransientError(ex))
         {
             // Wrap transient errors after retry attempts
-            var sanitizedMessage = ConnectionStringSanitizer.SanitizeExceptionMessage(
-                $"Transient error occurred after {MaxRetryAttempts} retry attempts. Please try again.",
-                contextProvider.GetContextInfo().Database);
             throw new Exception(
-                $"{sanitizedMessage} Error: {SqlQueryExecutor.GetErrorMessage(ex)}",
+                $"Transient error occurred after {MaxRetryAttempts} retry attempts. " +
+                $"Please try again. Error: {SqlQueryExecutor.GetErrorMessage(ex)}",
                 ex);
         }
     }
