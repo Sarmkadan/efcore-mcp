@@ -19,7 +19,7 @@ public sealed class MigrationInspector(IDbContextProvider contextProvider) : IMi
     /// <exception cref="ArgumentNullException">Thrown if the context provider returns null.</exception>
     public async Task<MigrationStatus> GetStatusAsync(CancellationToken ct = default)
     {
-        var ctx = contextProvider.GetContext();
+        await using var ctx = contextProvider.GetContext();
         ArgumentNullException.ThrowIfNull(ctx);
         var applied = (await ctx.Database.GetAppliedMigrationsAsync(ct)).ToList();
         var pending = (await ctx.Database.GetPendingMigrationsAsync(ct)).ToList();
@@ -33,7 +33,7 @@ public sealed class MigrationInspector(IDbContextProvider contextProvider) : IMi
     /// <returns>A <see cref="ModelDiff"/> containing whether differences exist and the list of operations.</returns>
     public ModelDiff DiffAgainstSnapshot()
     {
-        var ctx = contextProvider.GetContext();
+        using var ctx = contextProvider.GetContext();
         ArgumentNullException.ThrowIfNull(ctx);
         var services = ((IInfrastructure<IServiceProvider>)ctx).Instance;
         var migrationsAssembly = services.GetRequiredService<IMigrationsAssembly>();

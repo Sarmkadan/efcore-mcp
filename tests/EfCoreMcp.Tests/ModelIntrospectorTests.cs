@@ -62,7 +62,7 @@ public class BlogContext : DbContext
 internal sealed class TestContextProvider : IDbContextProvider
 {
     private readonly BlogContext _context = new();
-    public DbContext GetContext() => _context;
+    public DbContext GetContext() => new BlogContext();
     public ContextInfo GetContextInfo() =>
         new(nameof(BlogContext), "EfCoreMcp.Tests", _context.Database.ProviderName, null, false);
     public void Dispose() => _context.Dispose();

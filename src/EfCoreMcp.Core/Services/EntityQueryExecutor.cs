@@ -61,7 +61,7 @@ public sealed class EntityQueryExecutor(IDbContextProvider contextProvider, IMod
         var take = request.Limits.MaxRows;
         var skip = Math.Max(request.Skip, 0);
 
-        var ctx = contextProvider.GetContext();
+        await using var ctx = contextProvider.GetContext();
         var sw = Stopwatch.StartNew();
 
         try
@@ -347,7 +347,7 @@ public sealed class EntityQueryExecutor(IDbContextProvider contextProvider, IMod
     {
         ArgumentException.ThrowIfNullOrEmpty(entityName);
 
-        var ctx = contextProvider.GetContext();
+        await using var ctx = contextProvider.GetContext();
 
         try
         {

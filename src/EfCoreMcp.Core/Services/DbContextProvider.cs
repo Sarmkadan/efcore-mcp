@@ -40,7 +40,7 @@ public sealed class DbContextProvider : IDbContextProvider
 
     public ContextInfo GetContextInfo()
     {
-        var ctx = GetContext();
+        using var ctx = GetContext();
         bool canConnect;
         try { canConnect = ctx.Database.CanConnect(); }
         catch (Exception ex)

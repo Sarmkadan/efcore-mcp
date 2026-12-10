@@ -21,7 +21,7 @@ public sealed class ModelIntrospector : IModelIntrospector
 
     public ModelDescriptor DescribeModel()
     {
-        var ctx = _contextProvider.GetContext();
+        using var ctx = _contextProvider.GetContext();
         var assemblyIdentity = GetAssemblyIdentity(ctx);
 
         lock (_cacheLock)
@@ -59,7 +59,7 @@ public sealed class ModelIntrospector : IModelIntrospector
 
     public IReadOnlyList<string> ListEntityNames()
     {
-        var ctx = _contextProvider.GetContext();
+        using var ctx = _contextProvider.GetContext();
         var assemblyIdentity = GetAssemblyIdentity(ctx);
 
         lock (_cacheLock)
@@ -92,7 +92,7 @@ public sealed class ModelIntrospector : IModelIntrospector
     internal IEntityType? FindEntityType(string entityName)
     {
         ArgumentException.ThrowIfNullOrEmpty(entityName);
-        var ctx = _contextProvider.GetContext();
+        using var ctx = _contextProvider.GetContext();
         var model = DesignTimeModel(ctx);
         return model.GetEntityTypes().FirstOrDefault(e =>
             string.Equals(e.Name, entityName, StringComparison.OrdinalIgnoreCase) ||

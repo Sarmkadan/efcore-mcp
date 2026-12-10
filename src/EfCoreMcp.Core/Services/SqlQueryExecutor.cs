@@ -64,13 +64,18 @@ public sealed class SqlQueryExecutor(IDbContextProvider contextProvider) : ISqlQ
         var maxRows = limits.MaxRows;
         var timeoutSeconds = limits.TimeoutSeconds;
 
-        var ctx = contextProvider.GetContext();
+        // The context stays alive until the reader is disposed, which happens before this method returns.
+        await using var ctx = contextProvider.GetContext();
         var connection = ctx.Database.GetDbConnection();
         var sw = Stopwatch.StartNew();
+        var openedHere = false;
         try
         {
             if (connection.State != System.Data.ConnectionState.Open)
+            {
                 await connection.OpenAsync(ct);
+                openedHere = true;
+            }
 
             // Set connection to read-only mode as defense-in-depth
             var isReadOnly = await SqlGuard.TrySetReadOnlyAsync(connection, ct);
@@ -126,6 +131,12 @@ public sealed class SqlQueryExecutor(IDbContextProvider contextProvider) : ISqlQ
                 $"Transient error occurred after {MaxRetryAttempts} retry attempts. " +
                 $"Please try again. Error: {GetErrorMessage(ex)}",
                 ex);
+        }
+        finally
+        {
+            // Close only what this method opened; a connection that was already open belongs to the caller.
+            if (openedHere)
+                await connection.CloseAsync();
         }
     }
 
@@ -344,14 +355,18 @@ public sealed class SqlQueryExecutor(IDbContextProvider contextProvider) : ISqlQ
         if (timeoutSeconds < MinTimeoutSeconds || timeoutSeconds > MaxTimeoutSeconds)
             throw new QueryRejectedException(new QueryRejection(QueryRejectionCode.LimitExceeded, $"TimeoutSeconds must be between {MinTimeoutSeconds} and {MaxTimeoutSeconds}. Got: {timeoutSeconds}"));
 
-        var ctx = contextProvider.GetContext();
+        await using var ctx = contextProvider.GetContext();
         var providerName = ctx.Database.ProviderName ?? "";
         var connection = ctx.Database.GetDbConnection();
+        var openedHere = false;
 
         try
         {
             if (connection.State != System.Data.ConnectionState.Open)
+            {
                 await connection.OpenAsync(ct);
+                openedHere = true;
+            }
 
             var script = GetExplainScript(request.Sql, providerName);
 
@@ -380,6 +395,12 @@ public sealed class SqlQueryExecutor(IDbContextProvider contextProvider) : ISqlQ
             if (ct.IsCancellationRequested)
                 throw new OperationCanceledException("Query analysis was cancelled by the client.");
             throw;
+        }
+        finally
+        {
+            // Close only what this method opened; a connection that was already open belongs to the caller.
+            if (openedHere)
+                await connection.CloseAsync();
         }
     }
 
