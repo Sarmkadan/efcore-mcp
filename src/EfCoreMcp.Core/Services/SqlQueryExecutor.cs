@@ -91,25 +91,24 @@ public sealed class SqlQueryExecutor(IDbContextProvider contextProvider) : ISqlQ
             var rows = new List<IReadOnlyList<object?>>();
             var truncated = false;
 
+            // Stop after maxRows + 1 rows are read. The extra row only signals that more data exists;
+            // it is not serialized. This bounds memory even when the SQL rewrite was skipped.
             while (await reader.ReadAsync(ct))
             {
+                if (rows.Count == maxRows)
+                {
+                    truncated = true;
+                    break;
+                }
+
                 var row = new object?[reader.FieldCount];
                 for (var i = 0; i < reader.FieldCount; i++)
                     row[i] = reader.IsDBNull(i) ? null : ValueSerializer.Serialize(reader.GetValue(i), ctx.Database.ProviderName);
                 rows.Add(row);
             }
 
-            // If we got more rows than MaxRows, mark as truncated
-            // This can happen if the LIMIT clause couldn't be applied (e.g., complex query structure)
-            var totalRowCount = rows.Count;
-        if (totalRowCount > maxRows)
-            {
-                truncated = true;
-                rows = rows.Take(maxRows).ToList();
-            }
-
             sw.Stop();
-            return new QueryResult(columns, rows, totalRowCount, truncated, sw.ElapsedMilliseconds);
+            return new QueryResult(columns, rows, rows.Count, truncated, sw.ElapsedMilliseconds);
         }
         catch (OperationCanceledException)
         {
@@ -222,89 +221,104 @@ public sealed class SqlQueryExecutor(IDbContextProvider contextProvider) : ISqlQ
     }
 
     /// <summary>
-    /// Rewrites a SQL query to include a LIMIT clause for server-side row limiting.
-    /// Supports different SQL dialects based on the database provider.
+    /// Wraps a SELECT or WITH statement in a derived table with a row limit of <paramref name="maxRows"/> + 1,
+    /// so the reader can detect truncation. Statements are wrapped rather than appended to, which keeps the
+    /// limit outside any user comment, semicolon or subquery LIMIT.
     /// </summary>
-    /// <param name="sql">The original SQL query</param>
-    /// <param name="maxRows">Maximum number of rows to return</param>
+    /// <param name="sql">The original SQL query. Trailing whitespace, comments and semicolons are dropped.</param>
+    /// <param name="maxRows">Maximum number of rows to return to the caller.</param>
     /// <param name="providerName">Database provider name (e.g., "Microsoft.EntityFrameworkCore.SqlServer")</param>
-    /// <returns>Rewritten SQL query with LIMIT clause</returns>
+    /// <returns>
+    /// The rewritten query, or the trimmed original when it cannot be wrapped for the provider
+    /// (SQL Server WITH or ORDER BY queries, and non-SELECT statements). Those rely on the reader cap.
+    /// </returns>
     private static string RewriteSqlWithLimit(string sql, int maxRows, string? providerName)
     {
         ArgumentException.ThrowIfNullOrEmpty(sql);
 
-        // Normalize the SQL by trimming whitespace and removing trailing semicolons
-        var normalizedSql = sql.Trim();
-        if (normalizedSql.EndsWith(";", StringComparison.OrdinalIgnoreCase))
+        var body = TrimTrailingCommentsAndSemicolons(sql);
+        var isWith = body.StartsWith("WITH", StringComparison.OrdinalIgnoreCase);
+        if (!isWith && !body.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase))
+            return body;
+
+        var rowLimit = maxRows + 1;
+        var upperProvider = (providerName ?? "").ToUpperInvariant();
+
+        if (upperProvider.Contains("SQLSERVER"))
         {
-            normalizedSql = normalizedSql[..^1].Trim();
+            // SQL Server rejects a CTE inside a derived table, and rejects ORDER BY in a derived table
+            // unless TOP/OFFSET is also present. Fall back to the reader cap for both.
+            if (isWith || body.Contains("ORDER BY", StringComparison.OrdinalIgnoreCase))
+                return body;
+
+            return $"SELECT TOP ({rowLimit}) * FROM ({body}\n) AS efmcp_q";
         }
 
-        // Check if the query already has a LIMIT/OFFSET clause
-        if (HasLimitClause(normalizedSql))
-        {
-            // Query already has limiting, return as-is
-            return normalizedSql;
-        }
+        if (upperProvider.Contains("ORACLE"))
+            return $"SELECT * FROM ({body}\n) efmcp_q FETCH FIRST {rowLimit} ROWS ONLY";
 
-        // Determine the appropriate LIMIT syntax based on provider
-        var limitClause = (providerName ?? "").ToUpperInvariant() switch
-        {
-            var p when p.Contains("SQLSERVER") =>
-                $"OFFSET 0 ROWS FETCH NEXT {maxRows} ROWS ONLY",
-            var p when p.Contains("POSTGRESQL") =>
-                $"LIMIT {maxRows}",
-            var p when p.Contains("MYSQL") =>
-                $"LIMIT {maxRows}",
-            var p when p.Contains("SQLITE") =>
-                $"LIMIT {maxRows}",
-            var p when p.Contains("ORACLE") =>
-                $"FETCH FIRST {maxRows} ROWS ONLY",
-            _ => $"LIMIT {maxRows}" // Default to standard LIMIT syntax
-        };
-
-        // For SELECT queries, append the LIMIT clause
-        // Handle both simple SELECT statements and CTEs (WITH clauses)
-        if (normalizedSql.StartsWith("WITH", StringComparison.OrdinalIgnoreCase))
-        {
-            // For CTEs, we need to add the LIMIT after the main SELECT
-            // Find the last SELECT statement
-            var lastSelectIndex = normalizedSql.LastIndexOf("SELECT", StringComparison.OrdinalIgnoreCase);
-            if (lastSelectIndex >= 0)
-            {
-                // Insert the LIMIT clause before any trailing semicolon or end of string
-                var insertPosition = normalizedSql.IndexOf(';', lastSelectIndex);
-                if (insertPosition < 0)
-                {
-                    insertPosition = normalizedSql.Length;
-                }
-                return normalizedSql.Insert(insertPosition, " " + limitClause);
-            }
-        }
-        else if (normalizedSql.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase))
-        {
-            // Simple SELECT statement - append LIMIT at the end
-            return normalizedSql + " " + limitClause;
-        }
-
-        // For non-SELECT queries (shouldn't happen due to SqlGuard, but be safe)
-        return normalizedSql;
+        // PostgreSQL, MySQL, SQLite and any other provider: standard LIMIT on a derived table
+        return $"SELECT * FROM ({body}\n) AS efmcp_q LIMIT {rowLimit}";
     }
 
     /// <summary>
-    /// Checks if the SQL query already has a LIMIT or OFFSET clause.
+    /// Removes trailing whitespace, comments and semicolons from a SQL statement. Comment markers and
+    /// semicolons inside string literals and quoted identifiers are preserved.
     /// </summary>
-    /// <param name="sql">The SQL query to check</param>
-    /// <returns>True if the query has a limit clause; otherwise false</returns>
-    private static bool HasLimitClause(string sql)
+    /// <param name="sql">The SQL statement to trim</param>
+    /// <returns>The statement ending at its last significant character</returns>
+    private static string TrimTrailingCommentsAndSemicolons(string sql)
     {
-        var upperSql = sql.ToUpperInvariant();
-        return upperSql.Contains("LIMIT ") ||
-               upperSql.Contains("OFFSET ") ||
-               upperSql.Contains("FETCH FIRST ") ||
-               upperSql.Contains("TOP ") ||
-               upperSql.Contains("ROWNUM ") ||
-               upperSql.Contains("ROW_NUMBER()");
+        var end = 0;
+        var i = 0;
+
+        while (i < sql.Length)
+        {
+            var c = sql[i];
+            var next = i + 1 < sql.Length ? sql[i + 1] : '\0';
+
+            if (c == '-' && next == '-')
+            {
+                // Line comment: not significant. Runs to the end of the line.
+                i += 2;
+                while (i < sql.Length && sql[i] is not ('\n' or '\r'))
+                    i++;
+            }
+            else if (c == '/' && next == '*')
+            {
+                // Block comment: not significant. An unterminated one runs to the end of input.
+                var close = sql.IndexOf("*/", i + 2, StringComparison.Ordinal);
+                i = close < 0 ? sql.Length : close + 2;
+            }
+            else if (char.IsWhiteSpace(c))
+            {
+                i++;
+            }
+            else
+            {
+                i = c is '\'' or '"' or '`' or '[' ? SkipQuoted(sql, i) : i + 1;
+                end = i;
+            }
+        }
+
+        var trimmed = sql[..end];
+        while (trimmed.EndsWith(';'))
+            trimmed = trimmed[..^1].TrimEnd();
+
+        return trimmed;
+    }
+
+    /// <summary>
+    /// Returns the index just past the quoted token that starts at <paramref name="start"/>.
+    /// </summary>
+    /// <param name="sql">The SQL text</param>
+    /// <param name="start">Index of the opening quote, backtick or '['</param>
+    /// <returns>Index after the closing quote, or the length of the text if it is unterminated</returns>
+    private static int SkipQuoted(string sql, int start)
+    {
+        var close = sql[start] == '[' ? ']' : sql[start];
+        var end = sql.IndexOf(close, start + 1);
+        return end < 0 ? sql.Length : end + 1;
     }
 
 
