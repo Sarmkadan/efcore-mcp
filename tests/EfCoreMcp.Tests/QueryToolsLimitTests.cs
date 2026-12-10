@@ -182,7 +182,7 @@ public class QueryToolsLimitTests
             return Task.FromResult(new QueryResult([], [], 0, false, 0));
         }
 
-        public Task<long> CountAsync(string entityName, CancellationToken ct = default)
+        public Task<long> CountAsync(string entityName, int timeoutSeconds = SqlQueryExecutor.DefaultTimeoutSeconds, CancellationToken ct = default)
         {
             Counted.Add(entityName);
             return Task.FromResult(0L);

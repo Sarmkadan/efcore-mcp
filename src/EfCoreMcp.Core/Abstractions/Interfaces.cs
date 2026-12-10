@@ -1,4 +1,5 @@
 using EfCoreMcp.Core.Domain;
+using EfCoreMcp.Core.Services;
 using Microsoft.EntityFrameworkCore;
 
 namespace EfCoreMcp.Core.Abstractions;
@@ -27,7 +28,7 @@ public interface ISqlQueryExecutor
 public interface IEntityQueryExecutor
 {
     Task<QueryResult> ExecuteAsync(EntityQueryRequest request, CancellationToken ct = default);
-    Task<long> CountAsync(string entityName, CancellationToken ct = default);
+    Task<long> CountAsync(string entityName, int timeoutSeconds = SqlQueryExecutor.DefaultTimeoutSeconds, CancellationToken ct = default);
 }
 
 /// <summary>

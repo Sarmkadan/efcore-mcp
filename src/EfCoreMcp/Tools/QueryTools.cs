@@ -53,7 +53,7 @@ public sealed class QueryTools(ISqlQueryExecutor sqlExecutor, IEntityQueryExecut
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(entityName);
         guard.EnsureEntitySchemaAllowed(entityName);
-        return await entityExecutor.CountAsync(entityName, ct);
+        return await entityExecutor.CountAsync(entityName, ct: ct);
     }
 
     [McpServerTool(Name = "explain_sql"), Description("Generate an execution plan for a SQL query without executing it. Returns the query plan and performance heuristics.")]
