@@ -340,6 +340,10 @@ public sealed class SqlQueryExecutor(IDbContextProvider contextProvider) : ISqlQ
         if (rejection is not null)
             throw new QueryRejectedException(rejection);
 
+        var timeoutSeconds = request.Limits?.TimeoutSeconds ?? DefaultTimeoutSeconds;
+        if (timeoutSeconds < MinTimeoutSeconds || timeoutSeconds > MaxTimeoutSeconds)
+            throw new QueryRejectedException(new QueryRejection(QueryRejectionCode.LimitExceeded, $"TimeoutSeconds must be between {MinTimeoutSeconds} and {MaxTimeoutSeconds}. Got: {timeoutSeconds}"));
+
         var ctx = contextProvider.GetContext();
         var providerName = ctx.Database.ProviderName ?? "";
         var connection = ctx.Database.GetDbConnection();
@@ -349,19 +353,22 @@ public sealed class SqlQueryExecutor(IDbContextProvider contextProvider) : ISqlQ
             if (connection.State != System.Data.ConnectionState.Open)
                 await connection.OpenAsync(ct);
 
-            // Generate the appropriate EXPLAIN command based on provider
-            var explainCommand = GetExplainCommand(request.Sql, providerName);
+            var script = GetExplainScript(request.Sql, providerName);
 
-            await using var command = connection.CreateCommand();
-            command.CommandText = explainCommand;
-            var timeoutSeconds = request.Limits?.TimeoutSeconds ?? DefaultTimeoutSeconds;
-            if (timeoutSeconds < MinTimeoutSeconds || timeoutSeconds > MaxTimeoutSeconds)
-                throw new QueryRejectedException(new QueryRejection(QueryRejectionCode.LimitExceeded, $"TimeoutSeconds must be between {MinTimeoutSeconds} and {MaxTimeoutSeconds}. Got: {timeoutSeconds}"));
-            command.CommandTimeout = timeoutSeconds;
+            if (script.Setup is not null)
+                await ExecuteNonQueryAsync(connection, script.Setup, timeoutSeconds, ct);
 
-            // Execute the explain command
-            var result = await command.ExecuteScalarAsync(ct);
-            var executionPlan = result?.ToString() ?? string.Empty;
+            string executionPlan;
+            try
+            {
+                executionPlan = await ReadPlanAsync(connection, script.Explain, timeoutSeconds, providerName, ct);
+            }
+            finally
+            {
+                // Always restore session state (e.g. SHOWPLAN), even when the plan read failed or was cancelled
+                if (script.Teardown is not null)
+                    await ExecuteNonQueryAsync(connection, script.Teardown, timeoutSeconds, CancellationToken.None);
+            }
 
             // Generate a performance summary from the execution plan
             var summary = AnalyzeExecutionPlan(executionPlan, request.Sql, providerName);
@@ -377,12 +384,109 @@ public sealed class SqlQueryExecutor(IDbContextProvider contextProvider) : ISqlQ
     }
 
     /// <summary>
-    /// Generates the appropriate EXPLAIN command for the given SQL query based on the database provider.
+    /// Runs a command that returns no rows, such as a session setting or a statement that only populates a plan table.
+    /// </summary>
+    /// <param name="connection">Open database connection</param>
+    /// <param name="commandText">SQL text to execute</param>
+    /// <param name="timeoutSeconds">Command timeout in seconds</param>
+    /// <param name="ct">Cancellation token</param>
+    private static async Task ExecuteNonQueryAsync(System.Data.Common.DbConnection connection, string commandText, int timeoutSeconds, CancellationToken ct)
+    {
+        await using var command = connection.CreateCommand();
+        command.CommandText = commandText;
+        command.CommandTimeout = timeoutSeconds;
+        await command.ExecuteNonQueryAsync(ct);
+    }
+
+    /// <summary>
+    /// Runs a plan-producing command and joins every returned row into plain text.
+    /// </summary>
+    /// <param name="connection">Open database connection</param>
+    /// <param name="commandText">The EXPLAIN or plan-reading SQL text</param>
+    /// <param name="timeoutSeconds">Command timeout in seconds</param>
+    /// <param name="providerName">Database provider name, used to pick the row layout</param>
+    /// <param name="ct">Cancellation token</param>
+    /// <returns>The plan text, one line per returned row</returns>
+    private static async Task<string> ReadPlanAsync(System.Data.Common.DbConnection connection, string commandText, int timeoutSeconds, string providerName, CancellationToken ct)
+    {
+        await using var command = connection.CreateCommand();
+        command.CommandText = commandText;
+        command.CommandTimeout = timeoutSeconds;
+
+        await using var reader = await command.ExecuteReaderAsync(ct);
+
+        var columns = Enumerable.Range(0, reader.FieldCount).Select(reader.GetName).ToList();
+        var rows = new List<object?[]>();
+        while (await reader.ReadAsync(ct))
+        {
+            var row = new object?[reader.FieldCount];
+            for (var i = 0; i < reader.FieldCount; i++)
+                row[i] = reader.IsDBNull(i) ? null : reader.GetValue(i);
+            rows.Add(row);
+        }
+
+        return providerName.Contains("SQLITE", StringComparison.OrdinalIgnoreCase)
+            ? FormatSqlitePlan(columns, rows)
+            : FormatPlanRows(rows);
+    }
+
+    /// <summary>
+    /// Formats SQLite <c>EXPLAIN QUERY PLAN</c> rows (id, parent, notused, detail) as an indented tree.
+    /// Each row is indented two spaces per ancestor, using the parent id to find the depth.
+    /// </summary>
+    /// <param name="columns">Column names returned by the reader</param>
+    /// <param name="rows">Rows returned by the reader</param>
+    /// <returns>The plan text, one line per node</returns>
+    private static string FormatSqlitePlan(List<string> columns, IReadOnlyList<object?[]> rows)
+    {
+        var idIndex = columns.FindIndex(c => c.Equals("id", StringComparison.OrdinalIgnoreCase));
+        var parentIndex = columns.FindIndex(c => c.Equals("parent", StringComparison.OrdinalIgnoreCase));
+        var detailIndex = columns.FindIndex(c => c.Equals("detail", StringComparison.OrdinalIgnoreCase));
+        if (detailIndex < 0)
+            return FormatPlanRows(rows);
+
+        var depthById = new Dictionary<long, int>();
+        var lines = new List<string>(rows.Count);
+        foreach (var row in rows)
+        {
+            var depth = 0;
+            if (parentIndex >= 0 && row[parentIndex] is long parent && depthById.TryGetValue(parent, out var parentDepth))
+                depth = parentDepth + 1;
+
+            if (idIndex >= 0 && row[idIndex] is long id)
+                depthById[id] = depth;
+
+            lines.Add(new string(' ', depth * 2) + row[detailIndex]);
+        }
+
+        return string.Join("\n", lines);
+    }
+
+    /// <summary>
+    /// Formats plan rows by joining every column with " | " and every row with a newline.
+    /// </summary>
+    /// <param name="rows">Rows returned by the reader; null values render as "NULL"</param>
+    /// <returns>The plan text, one line per row</returns>
+    private static string FormatPlanRows(IEnumerable<object?[]> rows) =>
+        string.Join("\n", rows.Select(row => string.Join(" | ", row.Select(value =>
+            value is null ? "NULL" : Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture)))));
+
+    /// <summary>
+    /// The commands needed to produce a plan for one query: an optional setup command, the command whose rows form the plan,
+    /// and an optional teardown command that always runs after the plan is read.
+    /// </summary>
+    /// <param name="Setup">Command to run before the plan is read, or null</param>
+    /// <param name="Explain">Command whose returned rows are the plan</param>
+    /// <param name="Teardown">Command that restores session state after the plan is read, or null</param>
+    private sealed record ExplainScript(string? Setup, string Explain, string? Teardown);
+
+    /// <summary>
+    /// Builds the commands that produce an execution plan for the given SQL query based on the database provider.
     /// </summary>
     /// <param name="sql">The SQL query to analyze</param>
     /// <param name="providerName">Database provider name</param>
-    /// <returns>SQL command with EXPLAIN prefix appropriate for the provider</returns>
-    private static string GetExplainCommand(string sql, string providerName)
+    /// <returns>The explain script for the provider</returns>
+    private static ExplainScript GetExplainScript(string sql, string providerName)
     {
         ArgumentException.ThrowIfNullOrEmpty(sql);
 
@@ -396,34 +500,33 @@ public sealed class SqlQueryExecutor(IDbContextProvider contextProvider) : ISqlQ
 
         if (upperProvider.Contains("SQLSERVER"))
         {
-            // SQL Server uses SET SHOWPLAN_TEXT ON or query hint OPTION (SHOWPLAN_TEXT)
-            // For simplicity, we'll use the query hint approach
-            return $"SELECT * FROM ({normalizedSql}) AS subquery OPTION (SHOWPLAN_TEXT)";
+            // SHOWPLAN_TEXT must be switched on in its own batch; the query then returns its plan instead of running
+            return new ExplainScript("SET SHOWPLAN_TEXT ON", normalizedSql, "SET SHOWPLAN_TEXT OFF");
         }
         else if (upperProvider.Contains("POSTGRESQL"))
         {
-            // PostgreSQL uses EXPLAIN (ANALYZE) [FORMAT JSON]
-            return $"EXPLAIN (FORMAT TEXT) {normalizedSql}";
+            // PostgreSQL returns one row per plan line
+            return new ExplainScript(null, $"EXPLAIN (FORMAT TEXT) {normalizedSql}", null);
         }
         else if (upperProvider.Contains("MYSQL"))
         {
             // MySQL uses EXPLAIN [FORMAT=JSON]
-            return $"EXPLAIN {normalizedSql}";
+            return new ExplainScript(null, $"EXPLAIN {normalizedSql}", null);
         }
         else if (upperProvider.Contains("SQLITE"))
         {
             // SQLite uses EXPLAIN QUERY PLAN
-            return $"EXPLAIN QUERY PLAN {normalizedSql}";
+            return new ExplainScript(null, $"EXPLAIN QUERY PLAN {normalizedSql}", null);
         }
         else if (upperProvider.Contains("ORACLE"))
         {
-            // Oracle uses EXPLAIN PLAN FOR
-            return $"EXPLAIN PLAN FOR {normalizedSql} SELECT * FROM TABLE(DBMS_XPLAN.DISPLAY)";
+            // Oracle populates PLAN_TABLE in one statement and renders it in a separate one
+            return new ExplainScript($"EXPLAIN PLAN FOR {normalizedSql}", "SELECT * FROM TABLE(DBMS_XPLAN.DISPLAY)", null);
         }
         else
         {
             // Default to EXPLAIN for other providers (many support it)
-            return $"EXPLAIN {normalizedSql}";
+            return new ExplainScript(null, $"EXPLAIN {normalizedSql}", null);
         }
     }
 
@@ -465,7 +568,7 @@ public sealed class SqlQueryExecutor(IDbContextProvider contextProvider) : ISqlQ
         }
 
         // Check for large result sets
-        if (originalQuery.Contains("SELECT *") && !originalQuery.Contains("WHERE"))
+        if (upperQuery.Contains("SELECT *") && !upperQuery.Contains("WHERE"))
         {
             summary.Add("SELECT * without WHERE clause - consider adding filtering conditions.");
         }

@@ -134,6 +134,25 @@ public sealed class SqlQueryExecutorTests : IDisposable
         Assert.Equal("-- not a comment", result.Rows[0][1]);
     }
 
+    [Fact]
+    public async Task ExplainAsync_UnindexedFilter_PlanContainsScan()
+    {
+        var result = await _executor.ExplainAsync(
+            new SqlQueryRequest("SELECT id FROM items WHERE name = 'item5'"));
+
+        Assert.Contains("SCAN", result.ExecutionPlan);
+    }
+
+    [Fact]
+    public async Task ExplainAsync_PrimaryKeyLookup_PlanContainsSearch()
+    {
+        var result = await _executor.ExplainAsync(
+            new SqlQueryRequest("SELECT name FROM items WHERE id = 5"));
+
+        Assert.Contains("SEARCH", result.ExecutionPlan);
+        Assert.DoesNotContain("SCAN", result.ExecutionPlan);
+    }
+
     private sealed class ItemContextProvider(SqliteConnection connection) : IDbContextProvider
     {
         private readonly ItemContext _context = new(connection);
