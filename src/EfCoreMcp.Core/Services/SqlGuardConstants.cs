@@ -33,8 +33,6 @@ internal static class SqlGuardConstants
     // Regular expression patterns
     // -------------------------------------------------------------------------
 
-    public const string CommentPattern = @"--.*?$|/\*.*?\*/";
-    public const string StringLiteralPattern = @"'(?:[^']|'')*'";
     public const string WriteOperationPattern = @"\b(?:insert|update|delete|merge|drop|alter|create|truncate)\b";
     public const string WithKeywordPattern = @"\bwith\b";
 

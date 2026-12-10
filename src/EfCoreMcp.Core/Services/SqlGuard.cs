@@ -1,4 +1,5 @@
 using System.Data;
+using System.Text;
 using System.Text.RegularExpressions;
 using EfCoreMcp.Core.Domain;
 
@@ -49,12 +50,6 @@ public static partial class SqlGuard
         // The collection is initialised from SqlGuardConstants.StatementStartKeywords.
     };
 
-    [GeneratedRegex(SqlGuardConstants.CommentPattern, RegexOptions.Multiline | RegexOptions.Singleline)]
-    private static partial Regex CommentPattern();
-
-    [GeneratedRegex(SqlGuardConstants.StringLiteralPattern)]
-    private static partial Regex StringLiteralPattern();
-
     [GeneratedRegex(SqlGuardConstants.WriteOperationPattern, RegexOptions.IgnoreCase)]
     private static partial Regex WriteOperationPattern();
 
@@ -100,16 +95,82 @@ public static partial class SqlGuard
             : null;
     }
 
+    /// <summary>
+    /// Removes comments and replaces string literals with <c>''</c> in a single left-to-right scan,
+    /// then collapses whitespace. Comments are recognised before any whitespace is touched, so a
+    /// line comment always ends at the line break and cannot swallow the rest of the query.
+    /// Quoted identifiers are copied verbatim so that comment markers inside them are not treated as comments.
+    /// </summary>
     private static string StripCommentsAndLiterals(string sql)
     {
-        var normalizedSql = sql.Trim();
+        var builder = new StringBuilder(sql.Length);
+        var i = 0;
 
-        // Normalize line endings and whitespace
-        normalizedSql = Regex.Replace(normalizedSql, @"\r?\n", " ", RegexOptions.Multiline);
-        normalizedSql = Regex.Replace(normalizedSql, @"\s+", " ");
+        while (i < sql.Length)
+        {
+            var c = sql[i];
+            var next = i + 1 < sql.Length ? sql[i + 1] : '\0';
 
-        // Remove comments and string literals for safer parsing
-        return StringLiteralPattern().Replace(CommentPattern().Replace(normalizedSql, " "), "''").Trim();
+            if (c == '-' && next == '-')
+            {
+                // Line comment: runs to the end of the line; the line break itself is handled as whitespace.
+                i += 2;
+                while (i < sql.Length && sql[i] is not ('\n' or '\r'))
+                    i++;
+                builder.Append(' ');
+            }
+            else if (c == '/' && next == '*')
+            {
+                // Block comment: an unterminated one runs to the end of input.
+                var end = sql.IndexOf("*/", i + 2, StringComparison.Ordinal);
+                i = end < 0 ? sql.Length : end + 2;
+                builder.Append(' ');
+            }
+            else if (c == '\'')
+            {
+                i = SkipQuoted(sql, i, '\'');
+                builder.Append("''");
+            }
+            else if (c is '"' or '`' or '[')
+            {
+                var stop = SkipQuoted(sql, i, c == '[' ? ']' : c);
+                builder.Append(sql, i, stop - i);
+                i = stop;
+            }
+            else
+            {
+                builder.Append(c);
+                i++;
+            }
+        }
+
+        return Regex.Replace(builder.ToString(), @"\s+", " ").Trim();
+    }
+
+    /// <summary>
+    /// Returns the index just past the quoted section that starts at <paramref name="start"/>.
+    /// A doubled closing quote (other than for <c>]</c>) is an escaped quote; an unterminated section runs to the end of input.
+    /// </summary>
+    private static int SkipQuoted(string sql, int start, char close)
+    {
+        var i = start + 1;
+        while (i < sql.Length)
+        {
+            if (sql[i] == close)
+            {
+                if (close != ']' && i + 1 < sql.Length && sql[i + 1] == close)
+                {
+                    i += 2;
+                    continue;
+                }
+
+                return i + 1;
+            }
+
+            i++;
+        }
+
+        return sql.Length;
     }
 
     private static QueryRejection? ValidateSingleStatement(string normalizedSql, out string statement)
