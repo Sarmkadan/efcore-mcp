@@ -80,6 +80,14 @@ public sealed class DbContextProvider : IDbContextProvider
     }
 
     /// <summary>
+    /// Raised after the target assembly has been reloaded and the previous context has been replaced.
+    /// Handlers run on the thread that performed the reload (a file-watcher thread-pool thread, or the caller of
+    /// <see cref="Reload"/>) outside the provider's lock, so they may call back into the provider.
+    /// Not raised when a reload attempt fails; the previous context stays in use.
+    /// </summary>
+    public event EventHandler? Reloaded;
+
+    /// <summary>
     /// Reloads the assembly and creates a fresh DbContext.
     /// This should be called when the assembly file changes on disk.
     /// </summary>
@@ -93,7 +101,11 @@ public sealed class DbContextProvider : IDbContextProvider
             _cache.Dispose();
             _cache = new DbContextCache(_options, _logger, this);
         }
+
+        OnReloaded();
     }
+
+    private void OnReloaded() => Reloaded?.Invoke(this, EventArgs.Empty);
 
     public void Dispose()
     {
@@ -107,57 +119,75 @@ public sealed class DbContextProvider : IDbContextProvider
     {
         private readonly ContextConnectionOptions _options;
         private readonly ILogger<DbContextProvider> _logger;
-        private readonly IModelIntrospector? _introspector;
+        private readonly DbContextProvider _owner;
+        private readonly List<string> _staleTempDirs = [];
         private AssemblyLoadContext? _loadContext;
+        private string? _tempDir;
         private Func<DbContext>? _factory;
         private FileSystemWatcher? _watcher;
+        private string _assemblyPath = string.Empty;
         private DateTime _lastAssemblyWriteTime;
         private bool _disposed;
 
         public DbContextCache(
             ContextConnectionOptions options,
             ILogger<DbContextProvider> logger,
-            IDbContextProvider? provider = null)
+            DbContextProvider owner)
         {
             _options = options ?? throw new ArgumentNullException(nameof(options));
             _logger = logger ?? throw new ArgumentNullException(nameof(logger));
-            _introspector = provider as IModelIntrospector;
+            _owner = owner;
             Initialize();
+            AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
         }
 
         private void Initialize()
         {
+            _assemblyPath = ResolveAssemblyPath();
+            _lastAssemblyWriteTime = File.GetLastWriteTimeUtc(_assemblyPath);
+            Commit(LoadTarget(_assemblyPath));
+            SetupAssemblyWatcher();
+        }
+
+        private string ResolveAssemblyPath() =>
+            AssemblyPathValidator.Resolve(_options.AssemblyPath, _options.AssemblyRoot);
+
+        /// <summary>
+        /// Loads the assembly into a new collectible context without touching the current state.
+        /// On failure everything created here is released and the exception propagates.
+        /// </summary>
+        private Target LoadTarget(string assemblyPath)
+        {
             // Re-validate here, not only at startup: this is the point where the assembly's code runs.
-            var assemblyPath = AssemblyPathValidator.Resolve(_options.AssemblyPath, _options.AssemblyRoot);
-            var assemblyDir = Path.GetDirectoryName(assemblyPath)!;
-            var assemblyName = Path.GetFileName(assemblyPath);
-
-            // Copy assembly to temp directory for shadow loading
             var tempPath = CreateTempAssemblyCopy(assemblyPath);
-
-            // Load assembly in a collectible context
-            _loadContext = new AssemblyLoadContext("efcore-mcp-target-" + Guid.NewGuid(), isCollectible: true);
-            _loadContext.Resolving += (ctx, name) =>
+            var tempDir = Path.GetDirectoryName(tempPath)!;
+            AssemblyLoadContext? loadContext = null;
+            try
             {
-                var candidate = Path.Combine(Path.GetDirectoryName(tempPath)!, name.Name + ".dll");
-                return File.Exists(candidate) ? ctx.LoadFromAssemblyPath(candidate) : null;
-            };
+                loadContext = new AssemblyLoadContext("efcore-mcp-target-" + Guid.NewGuid(), isCollectible: true);
+                loadContext.Resolving += (ctx, name) =>
+                {
+                    var candidate = Path.Combine(tempDir, name.Name + ".dll");
+                    return File.Exists(candidate) ? ctx.LoadFromAssemblyPath(candidate) : null;
+                };
 
-            var assembly = _loadContext.LoadFromAssemblyPath(tempPath);
-            _lastAssemblyWriteTime = File.GetLastWriteTimeUtc(assemblyPath);
+                var assembly = loadContext.LoadFromAssemblyPath(tempPath);
+                var contextType = ResolveContextType(assembly);
+                var factory = FindDesignTimeFactory(assembly, contextType) ?? CreateDefaultFactory(contextType);
 
-            // Set up file watcher to detect assembly changes
-            SetupAssemblyWatcher(assemblyPath, tempPath);
+                _logger.LogInformation(
+                    "Loaded context assembly {AssemblyPath} with context type {ContextType}",
+                    assemblyPath,
+                    contextType.FullName ?? contextType.Name);
 
-            // Create context factory
-            var contextType = ResolveContextType(assembly);
-            var factory = FindDesignTimeFactory(assembly, contextType);
-            _factory = factory ?? CreateDefaultFactory(contextType);
-
-            _logger.LogInformation(
-                "Loaded context assembly {AssemblyPath} with context type {ContextType}",
-                assemblyPath,
-                contextType.FullName ?? contextType.Name);
+                return new Target(loadContext, tempDir, factory);
+            }
+            catch
+            {
+                UnloadQuietly(loadContext);
+                TryDeleteDirectory(tempDir);
+                throw;
+            }
         }
 
         private static string CreateTempAssemblyCopy(string sourcePath)
@@ -168,81 +198,108 @@ public sealed class DbContextProvider : IDbContextProvider
             Directory.CreateDirectory(tempDir);
 
             var tempPath = Path.Combine(tempDir, Path.GetFileName(sourcePath));
-            File.Copy(sourcePath, tempPath, overwrite: true);
-
-            // Clean up temp files on application exit
-            AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+            try
             {
-                try { Directory.Delete(tempDir, recursive: true); }
-                catch { /* Best effort cleanup */ }
-            };
-
-            return tempPath;
+                File.Copy(sourcePath, tempPath, overwrite: true);
+                return tempPath;
+            }
+            catch
+            {
+                TryDeleteDirectory(tempDir);
+                throw;
+            }
         }
 
-        private void SetupAssemblyWatcher(string assemblyPath, string tempPath)
+        /// <summary>
+        /// Makes the new state current. Must run under the provider's lock.
+        /// </summary>
+        private void Commit(Target next)
         {
-            var assemblyDir = Path.GetDirectoryName(assemblyPath)!;
+            var previousContext = _loadContext;
+            var previousDir = _tempDir;
 
-            _watcher = new FileSystemWatcher(assemblyDir, Path.GetFileName(assemblyPath))
+            _loadContext = next.LoadContext;
+            _tempDir = next.TempDir;
+            _factory = next.Factory;
+
+            UnloadQuietly(previousContext);
+            if (previousDir is not null)
             {
-                NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName,
-                EnableRaisingEvents = true
-            };
-
-            _watcher.Changed += (_, e) => HandleAssemblyChanged(assemblyPath, tempPath, e);
-            _watcher.Deleted += (_, e) => HandleAssemblyChanged(assemblyPath, tempPath, e);
-            _watcher.Created += (_, e) => HandleAssemblyChanged(assemblyPath, tempPath, e);
+                _staleTempDirs.Add(previousDir);
+            }
+            DeleteStaleTempDirs();
         }
 
-        private void HandleAssemblyChanged(string assemblyPath, string tempPath, FileSystemEventArgs e)
+        private void SetupAssemblyWatcher()
         {
-            // Debounce rapid changes
+            _watcher?.Dispose();
+
+            var assemblyDir = Path.GetDirectoryName(_assemblyPath)!;
+            var watcher = new FileSystemWatcher(assemblyDir, Path.GetFileName(_assemblyPath))
+            {
+                NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName
+            };
+
+            watcher.Changed += OnAssemblyFileEvent;
+            watcher.Deleted += OnAssemblyFileEvent;
+            watcher.Created += OnAssemblyFileEvent;
+            watcher.EnableRaisingEvents = true;
+            _watcher = watcher;
+        }
+
+        private void OnAssemblyFileEvent(object sender, FileSystemEventArgs e) => HandleAssemblyChanged();
+
+        private void HandleAssemblyChanged()
+        {
+            // Debounce rapid changes. Sleep before taking the lock so GetContext callers are not blocked meanwhile.
             Thread.Sleep(200);
 
-            try
+            var reloaded = false;
+            lock (_owner._gate)
             {
-                var currentWriteTime = File.GetLastWriteTimeUtc(assemblyPath);
-                if (currentWriteTime != _lastAssemblyWriteTime)
+                if (_disposed) return;
+
+                try
                 {
-                    lock (this)
-                    {
-                        if (!_disposed && currentWriteTime != _lastAssemblyWriteTime)
-                        {
-                            _lastAssemblyWriteTime = currentWriteTime;
-                            ReloadInternal(assemblyPath, tempPath);
-                        }
-                    }
+                    var currentWriteTime = File.GetLastWriteTimeUtc(_assemblyPath);
+                    if (currentWriteTime == _lastAssemblyWriteTime) return;
+
+                    _lastAssemblyWriteTime = currentWriteTime;
+                    reloaded = ReloadInternal();
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Failed to check assembly {AssemblyPath} for changes", _assemblyPath);
                 }
             }
-            catch { /* Ignore errors during watcher events */ }
+
+            if (reloaded)
+            {
+                _owner.OnReloaded();
+            }
         }
 
-        private void ReloadInternal(string assemblyPath, string tempPath)
+        /// <summary>
+        /// Loads the changed assembly and swaps it in only when loading succeeds.
+        /// </summary>
+        /// <returns><see langword="true"/> when the new context was committed; <see langword="false"/> when it failed.</returns>
+        private bool ReloadInternal()
         {
+            Target next;
             try
             {
-                // Dispose old context and load context
-                _loadContext?.Unload();
-                _introspector?.InvalidateCache();
-                _loadContext = null;
-
-                // Clean up temp files before recreating
-                try { File.Delete(tempPath); }
-                catch { /* Best effort */ }
-
-                // Recreate cache with new assembly
-                _logger.LogDebug(
-                    "Recreating context cache for assembly {AssemblyPath}",
-                    assemblyPath);
-                Initialize();
+                next = LoadTarget(ResolveAssemblyPath());
             }
             catch (Exception ex)
             {
-                // If reload fails, keep using old context
-                // This prevents crashes during development when assembly is in invalid state
-                Console.Error.WriteLine($"Failed to reload assembly: {ex.Message}");
+                // A half-written or invalid assembly must not break the running session; keep the previous context.
+                _logger.LogError(ex, "Failed to reload assembly {AssemblyPath}; keeping the previous context", _assemblyPath);
+                return false;
             }
+
+            _logger.LogDebug("Recreating context cache for assembly {AssemblyPath}", _assemblyPath);
+            Commit(next);
+            return true;
         }
 
         public DbContext GetOrCreate()
@@ -311,17 +368,64 @@ public sealed class DbContextProvider : IDbContextProvider
             return () => (DbContext)method.Invoke(factory, [Array.Empty<string>()])!;
         }
 
+        private void UnloadQuietly(AssemblyLoadContext? context)
+        {
+            if (context is null) return;
+
+            try { context.Unload(); }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to unload previous assembly context");
+            }
+        }
+
+        private void DeleteStaleTempDirs() => _staleTempDirs.RemoveAll(TryDeleteDirectory);
+
+        private static bool TryDeleteDirectory(string directory)
+        {
+            // A directory can stay locked (Windows) until its context is collected; it is retried later.
+            try
+            {
+                Directory.Delete(directory, recursive: true);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private void OnProcessExit(object? sender, EventArgs e)
+        {
+            DeleteStaleTempDirs();
+            if (_tempDir is not null)
+            {
+                TryDeleteDirectory(_tempDir);
+            }
+        }
+
         public void Dispose()
         {
             if (_disposed) return;
             _disposed = true;
 
+            AppDomain.CurrentDomain.ProcessExit -= OnProcessExit;
+
             try { _watcher?.Dispose(); }
             catch { /* Best effort */ }
+            _watcher = null;
 
-            try { _loadContext?.Unload();
-                _introspector?.InvalidateCache(); }
-            catch { /* Best effort */ }
+            UnloadQuietly(_loadContext);
+            _loadContext = null;
+
+            if (_tempDir is not null)
+            {
+                _staleTempDirs.Add(_tempDir);
+                _tempDir = null;
+            }
+            DeleteStaleTempDirs();
         }
+
+        private sealed record Target(AssemblyLoadContext LoadContext, string TempDir, Func<DbContext> Factory);
     }
 }

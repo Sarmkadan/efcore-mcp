@@ -17,7 +17,14 @@ public sealed class ModelIntrospector : IModelIntrospector
     {
         ArgumentNullException.ThrowIfNull(contextProvider);
         _contextProvider = contextProvider;
+
+        if (contextProvider is DbContextProvider provider)
+        {
+            provider.Reloaded += OnContextReloaded;
+        }
     }
+
+    private void OnContextReloaded(object? sender, EventArgs e) => InvalidateCache();
 
     public ModelDescriptor DescribeModel()
     {
