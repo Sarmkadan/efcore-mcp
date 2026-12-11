@@ -245,6 +245,21 @@ public sealed class SqlQueryExecutorTests : IDisposable
         Assert.Contains("cancelled by the client", exception.Message);
     }
 
+    [Fact]
+    public async Task ExecuteUnvalidatedNonQueryAsync_Update_FailsWithReadOnlyError()
+    {
+        // Bypasses SqlGuard on purpose: only the provider-level read-only mode should stop the write.
+        var exception = await Assert.ThrowsAsync<SqliteException>(() =>
+            _executor.ExecuteUnvalidatedNonQueryAsync("UPDATE items SET name = 'changed' WHERE id = 1"));
+
+        Assert.Contains("attempt to write a readonly database", exception.Message);
+
+        // query_only is restored afterwards, so the same connection can still write.
+        using var command = _connection.CreateCommand();
+        command.CommandText = "UPDATE items SET name = 'changed' WHERE id = 1";
+        Assert.Equal(1, command.ExecuteNonQuery());
+    }
+
     private sealed class ItemContextProvider(SqliteConnection connection) : IDbContextProvider
     {
         private readonly ItemContext _context = new(connection);

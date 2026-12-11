@@ -1,7 +1,9 @@
 using System.Data;
+using System.Data.Common;
 using System.Text;
 using System.Text.RegularExpressions;
 using EfCoreMcp.Core.Domain;
+using Microsoft.Extensions.Logging;
 
 namespace EfCoreMcp.Core.Services;
 
@@ -290,20 +292,160 @@ public static partial class SqlGuard
     }
 
     /// <summary>
-    /// Configures a database connection to be read-only if the provider supports it.
-    /// Currently returns true for all connections as a placeholder for future provider-specific implementations.
-    /// The primary defense is the SQL-level validation in Validate().
+    /// Starts provider-level read-only enforcement on <paramref name="connection"/>. The connection must be open.
+    /// The returned scope must be disposed once the command and reader that use it are disposed; disposal rolls
+    /// back the transaction it opened and restores any session setting it changed.
     /// </summary>
-    /// <param name="connection">The database connection to configure</param>
+    /// <param name="connection">Open connection the query will run on</param>
+    /// <param name="providerName">EF Core provider name used to choose the mechanism (SQLite, PostgreSQL, MySQL, SQL Server)</param>
+    /// <param name="logger">Receives a warning when the provider has no known mechanism; may be null</param>
     /// <param name="ct">Cancellation token</param>
-    /// <returns>True to indicate defense-in-depth is in place</returns>
-    public static Task<bool> TrySetReadOnlyAsync(IDbConnection connection, CancellationToken ct = default)
+    /// <returns>
+    /// A scope whose <see cref="ReadOnlyScope.IsReadOnly"/> is false when the provider is unknown. In that case
+    /// only the SQL-level checks in <see cref="Validate(string)"/> protect the query.
+    /// </returns>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="connection"/> is null</exception>
+    internal static Task<ReadOnlyScope> TrySetReadOnlyAsync(DbConnection connection, string? providerName, ILogger? logger, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(connection);
-        // Placeholder: In a real implementation, this would configure the connection for read-only mode
-        // using provider-specific commands (PRAGMA for SQLite, SET TRANSACTION READ ONLY for PostgreSQL, etc.)
-        // For now, we rely on the SQL-level validation as the primary defense mechanism.
-        // IMPORTANT: Do not throw ReadOnlyQueryViolationException here - use QueryRejection/QueryRejectedException instead.
-        return Task.FromResult(true);
+        return ReadOnlyScope.BeginAsync(connection, providerName, logger, ct);
+    }
+}
+
+/// <summary>
+/// Provider-level read-only enforcement for a single query. Obtained from <see cref="SqlGuard.TrySetReadOnlyAsync"/>.
+/// </summary>
+/// <remarks>
+/// <list type="bullet">
+/// <item><description>SQLite: <c>PRAGMA query_only = ON</c> on the connection, reset to OFF on disposal.</description></item>
+/// <item><description>PostgreSQL: a driver transaction made read-only with <c>SET TRANSACTION READ ONLY</c>, rolled back on disposal.</description></item>
+/// <item><description>MySQL: <c>START TRANSACTION READ ONLY</c>, rolled back with <c>ROLLBACK</c> on disposal.</description></item>
+/// <item><description>SQL Server: a driver transaction that is always rolled back, so nothing a query writes persists.
+/// SQL Server has no read-only transaction mode.</description></item>
+/// </list>
+/// </remarks>
+internal sealed class ReadOnlyScope : IAsyncDisposable
+{
+    private readonly DbConnection _connection;
+    private readonly ILogger? _logger;
+    private readonly DbTransaction? _transaction;
+    private readonly string? _rollbackSql;
+    private readonly string? _restoreSql;
+    private bool _disposed;
+
+    private ReadOnlyScope(DbConnection connection, ILogger? logger, bool isReadOnly, DbTransaction? transaction, string? rollbackSql, string? restoreSql)
+    {
+        _connection = connection;
+        _logger = logger;
+        IsReadOnly = isReadOnly;
+        _transaction = transaction;
+        _rollbackSql = rollbackSql;
+        _restoreSql = restoreSql;
+    }
+
+    /// <summary>
+    /// True when the provider enforces read-only execution. False when the provider is unknown and nothing was applied.
+    /// </summary>
+    public bool IsReadOnly { get; }
+
+    /// <summary>
+    /// The driver transaction every command on the connection must be assigned to, or null when the provider
+    /// needs no driver transaction. Null is also returned when the mechanism is session-level or raw SQL.
+    /// </summary>
+    public DbTransaction? Transaction => _transaction;
+
+    /// <summary>
+    /// Applies the read-only mechanism for <paramref name="providerName"/> and returns the scope that undoes it.
+    /// </summary>
+    /// <param name="connection">Open connection</param>
+    /// <param name="providerName">EF Core provider name</param>
+    /// <param name="logger">Logger for the unknown-provider warning; may be null</param>
+    /// <param name="ct">Cancellation token</param>
+    /// <returns>The scope for the query</returns>
+    internal static async Task<ReadOnlyScope> BeginAsync(DbConnection connection, string? providerName, ILogger? logger, CancellationToken ct)
+    {
+        var upper = (providerName ?? "").ToUpperInvariant();
+
+        if (upper.Contains("SQLITE"))
+        {
+            await ExecuteNonQueryAsync(connection, null, "PRAGMA query_only = ON", ct);
+            return new ReadOnlyScope(connection, logger, true, null, null, "PRAGMA query_only = OFF");
+        }
+
+        if (upper.Contains("POSTGRESQL"))
+        {
+            // BEGIN is sent by the driver; READ ONLY is applied inside that transaction rather than as a second BEGIN.
+            var transaction = await connection.BeginTransactionAsync(ct);
+            try
+            {
+                await ExecuteNonQueryAsync(connection, transaction, "SET TRANSACTION READ ONLY", ct);
+            }
+            catch
+            {
+                await transaction.RollbackAsync(CancellationToken.None);
+                await transaction.DisposeAsync();
+                throw;
+            }
+            return new ReadOnlyScope(connection, logger, true, transaction, null, null);
+        }
+
+        if (upper.Contains("MYSQL"))
+        {
+            await ExecuteNonQueryAsync(connection, null, "START TRANSACTION READ ONLY", ct);
+            return new ReadOnlyScope(connection, logger, true, null, "ROLLBACK", null);
+        }
+
+        if (upper.Contains("SQLSERVER"))
+        {
+            var transaction = await connection.BeginTransactionAsync(ct);
+            return new ReadOnlyScope(connection, logger, true, transaction, null, null);
+        }
+
+        logger?.LogWarning(
+            "No read-only enforcement is available for provider {ProviderName}; only SQL-level validation applies.",
+            providerName ?? "(unknown)");
+        return new ReadOnlyScope(connection, logger, false, null, null, null);
+    }
+
+    /// <summary>
+    /// Rolls back the transaction and restores the session setting, if the connection is still open.
+    /// Failures are logged, not thrown, so they do not hide the query's own exception.
+    /// </summary>
+    public async ValueTask DisposeAsync()
+    {
+        if (_disposed)
+            return;
+        _disposed = true;
+
+        try
+        {
+            if (_connection.State == ConnectionState.Open)
+            {
+                if (_transaction is not null)
+                    await _transaction.RollbackAsync(CancellationToken.None);
+                else if (_rollbackSql is not null)
+                    await ExecuteNonQueryAsync(_connection, null, _rollbackSql, CancellationToken.None);
+
+                if (_restoreSql is not null)
+                    await ExecuteNonQueryAsync(_connection, null, _restoreSql, CancellationToken.None);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogWarning(ex, "Failed to end the read-only scope; the connection may still hold a transaction or a read-only setting.");
+        }
+        finally
+        {
+            if (_transaction is not null)
+                await _transaction.DisposeAsync();
+        }
+    }
+
+    private static async Task ExecuteNonQueryAsync(DbConnection connection, DbTransaction? transaction, string commandText, CancellationToken ct)
+    {
+        await using var command = connection.CreateCommand();
+        command.CommandText = commandText;
+        command.Transaction = transaction;
+        await command.ExecuteNonQueryAsync(ct);
     }
 }

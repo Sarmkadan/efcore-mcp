@@ -3,13 +3,16 @@ using System.Diagnostics;
 using EfCoreMcp.Core.Abstractions;
 using EfCoreMcp.Core.Domain;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 
 namespace EfCoreMcp.Core.Services;
 
 /// <summary>
 /// SQL query executor with transient fault retry and cancellation support.
 /// </summary>
-public sealed class SqlQueryExecutor(IDbContextProvider contextProvider) : ISqlQueryExecutor
+/// <param name="contextProvider">Source of the DbContext each query runs on</param>
+/// <param name="logger">Receives a warning when the provider has no read-only mechanism; null disables the warning</param>
+public sealed class SqlQueryExecutor(IDbContextProvider contextProvider, ILogger<SqlQueryExecutor>? logger = null) : ISqlQueryExecutor
 {
     /// <summary>
     /// The maximum allowed number of rows returned by a query.
@@ -77,8 +80,8 @@ public sealed class SqlQueryExecutor(IDbContextProvider contextProvider) : ISqlQ
                 openedHere = true;
             }
 
-            // Set connection to read-only mode as defense-in-depth
-            var isReadOnly = await SqlGuard.TrySetReadOnlyAsync(connection, ct);
+            // Provider-level read-only enforcement as defense-in-depth. Disposed (rolled back) after the reader.
+            await using var readOnly = await SqlGuard.TrySetReadOnlyAsync(connection, ctx.Database.ProviderName, logger, ct);
 
             // Rewrite the SQL query to include a LIMIT clause for server-side row limiting
             var rewrittenSql = RewriteSqlWithLimit(request.Sql, maxRows, ctx.Database.ProviderName);
@@ -86,6 +89,7 @@ public sealed class SqlQueryExecutor(IDbContextProvider contextProvider) : ISqlQ
             await using var command = connection.CreateCommand();
             command.CommandText = rewrittenSql;
             command.CommandTimeout = timeoutSeconds;
+            command.Transaction = readOnly.Transaction;
 
             // Execute with retry policy for transient errors
             await using var reader = await ExecuteWithRetryAsync(
@@ -135,6 +139,33 @@ public sealed class SqlQueryExecutor(IDbContextProvider contextProvider) : ISqlQ
         finally
         {
             // Close only what this method opened; a connection that was already open belongs to the caller.
+            if (openedHere)
+                await connection.CloseAsync();
+        }
+    }
+
+    /// <summary>
+    /// Runs a non-query statement with the same provider-level read-only enforcement as <see cref="ExecuteAsync"/>,
+    /// but without SqlGuard validation. Lets tests confirm that the provider alone rejects writes.
+    /// </summary>
+    /// <param name="sql">Statement to run; not validated</param>
+    /// <param name="ct">Cancellation token</param>
+    /// <returns>Rows affected as reported by the provider</returns>
+    internal async Task<int> ExecuteUnvalidatedNonQueryAsync(string sql, CancellationToken ct = default)
+    {
+        await using var ctx = contextProvider.GetContext();
+        var connection = ctx.Database.GetDbConnection();
+        var openedHere = connection.State != System.Data.ConnectionState.Open;
+        if (openedHere)
+            await connection.OpenAsync(ct);
+
+        try
+        {
+            await using var readOnly = await SqlGuard.TrySetReadOnlyAsync(connection, ctx.Database.ProviderName, logger, ct);
+            return await ExecuteNonQueryAsync(connection, readOnly.Transaction, sql, DefaultTimeoutSeconds, ct);
+        }
+        finally
+        {
             if (openedHere)
                 await connection.CloseAsync();
         }
@@ -368,21 +399,25 @@ public sealed class SqlQueryExecutor(IDbContextProvider contextProvider) : ISqlQ
                 openedHere = true;
             }
 
+            // Provider-level read-only enforcement. Disposed (rolled back) after the plan has been read.
+            await using var readOnly = await SqlGuard.TrySetReadOnlyAsync(connection, providerName, logger, ct);
+            var transaction = readOnly.Transaction;
+
             var script = GetExplainScript(request.Sql, providerName);
 
             if (script.Setup is not null)
-                await ExecuteNonQueryAsync(connection, script.Setup, timeoutSeconds, ct);
+                await ExecuteNonQueryAsync(connection, transaction, script.Setup, timeoutSeconds, ct);
 
             string executionPlan;
             try
             {
-                executionPlan = await ReadPlanAsync(connection, script.Explain, timeoutSeconds, providerName, ct);
+                executionPlan = await ReadPlanAsync(connection, transaction, script.Explain, timeoutSeconds, providerName, ct);
             }
             finally
             {
                 // Always restore session state (e.g. SHOWPLAN), even when the plan read failed or was cancelled
                 if (script.Teardown is not null)
-                    await ExecuteNonQueryAsync(connection, script.Teardown, timeoutSeconds, CancellationToken.None);
+                    await ExecuteNonQueryAsync(connection, transaction, script.Teardown, timeoutSeconds, CancellationToken.None);
             }
 
             // Generate a performance summary from the execution plan
@@ -408,31 +443,35 @@ public sealed class SqlQueryExecutor(IDbContextProvider contextProvider) : ISqlQ
     /// Runs a command that returns no rows, such as a session setting or a statement that only populates a plan table.
     /// </summary>
     /// <param name="connection">Open database connection</param>
+    /// <param name="transaction">Transaction from the read-only scope, or null when none is open</param>
     /// <param name="commandText">SQL text to execute</param>
     /// <param name="timeoutSeconds">Command timeout in seconds</param>
     /// <param name="ct">Cancellation token</param>
-    private static async Task ExecuteNonQueryAsync(System.Data.Common.DbConnection connection, string commandText, int timeoutSeconds, CancellationToken ct)
+    private static async Task<int> ExecuteNonQueryAsync(System.Data.Common.DbConnection connection, DbTransaction? transaction, string commandText, int timeoutSeconds, CancellationToken ct)
     {
         await using var command = connection.CreateCommand();
         command.CommandText = commandText;
         command.CommandTimeout = timeoutSeconds;
-        await command.ExecuteNonQueryAsync(ct);
+        command.Transaction = transaction;
+        return await command.ExecuteNonQueryAsync(ct);
     }
 
     /// <summary>
     /// Runs a plan-producing command and joins every returned row into plain text.
     /// </summary>
     /// <param name="connection">Open database connection</param>
+    /// <param name="transaction">Transaction from the read-only scope, or null when none is open</param>
     /// <param name="commandText">The EXPLAIN or plan-reading SQL text</param>
     /// <param name="timeoutSeconds">Command timeout in seconds</param>
     /// <param name="providerName">Database provider name, used to pick the row layout</param>
     /// <param name="ct">Cancellation token</param>
     /// <returns>The plan text, one line per returned row</returns>
-    private static async Task<string> ReadPlanAsync(System.Data.Common.DbConnection connection, string commandText, int timeoutSeconds, string providerName, CancellationToken ct)
+    private static async Task<string> ReadPlanAsync(System.Data.Common.DbConnection connection, DbTransaction? transaction, string commandText, int timeoutSeconds, string providerName, CancellationToken ct)
     {
         await using var command = connection.CreateCommand();
         command.CommandText = commandText;
         command.CommandTimeout = timeoutSeconds;
+        command.Transaction = transaction;
 
         await using var reader = await command.ExecuteReaderAsync(ct);
 
