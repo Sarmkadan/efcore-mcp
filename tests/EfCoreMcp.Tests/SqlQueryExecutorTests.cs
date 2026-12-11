@@ -153,6 +153,98 @@ public sealed class SqlQueryExecutorTests : IDisposable
         Assert.DoesNotContain("SCAN", result.ExecutionPlan);
     }
 
+    [Theory]
+    [InlineData("DELETE FROM items")]
+    [InlineData("SELECT 1; SELECT 2")]
+    public async Task ExecuteAsync_RejectedBySqlGuard_ThrowsQueryRejectedExceptionWithCode(string sql)
+    {
+        var exception = await Assert.ThrowsAsync<QueryRejectedException>(() =>
+            _executor.ExecuteAsync(new SqlQueryRequest(sql)));
+
+        var expected = sql.StartsWith("DELETE", StringComparison.Ordinal)
+            ? QueryRejectionCode.ForbiddenKeyword
+            : QueryRejectionCode.MultipleStatements;
+        Assert.Equal(expected, exception.Code);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    [InlineData(10_001)]
+    public async Task ExecuteAsync_MaxRowsOutOfRange_ThrowsLimitExceeded(int maxRows)
+    {
+        var exception = await Assert.ThrowsAsync<QueryRejectedException>(() =>
+            _executor.ExecuteAsync(new SqlQueryRequest("SELECT id FROM items", new QueryLimits(MaxRows: maxRows))));
+
+        Assert.Equal(QueryRejectionCode.LimitExceeded, exception.Code);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    [InlineData(301)]
+    public async Task ExecuteAsync_TimeoutOutOfRange_ThrowsLimitExceeded(int timeoutSeconds)
+    {
+        var exception = await Assert.ThrowsAsync<QueryRejectedException>(() =>
+            _executor.ExecuteAsync(new SqlQueryRequest("SELECT id FROM items", new QueryLimits(TimeoutSeconds: timeoutSeconds))));
+
+        Assert.Equal(QueryRejectionCode.LimitExceeded, exception.Code);
+    }
+
+    [Theory]
+    [InlineData(1, 1)]
+    [InlineData(10_000, 300)]
+    public async Task ExecuteAsync_LimitsAtBounds_AreAccepted(int maxRows, int timeoutSeconds)
+    {
+        var result = await _executor.ExecuteAsync(
+            new SqlQueryRequest("SELECT id FROM items", new QueryLimits(MaxRows: maxRows, TimeoutSeconds: timeoutSeconds)));
+
+        Assert.Equal(Math.Min(maxRows, ItemCount), result.RowCount);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_ColumnsSelectedOutOfOrder_ReturnInSelectOrder()
+    {
+        var result = await _executor.ExecuteAsync(
+            new SqlQueryRequest("SELECT name, id FROM items WHERE id <= 2", new QueryLimits(MaxRows: 10)));
+
+        Assert.Equal(["name", "id"], result.Columns);
+        Assert.Equal("item1", result.Rows[0][0]);
+        Assert.Equal(1, Convert.ToInt32(result.Rows[0][1]));
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_NullColumnValue_ReturnsNull()
+    {
+        var result = await _executor.ExecuteAsync(
+            new SqlQueryRequest("SELECT id, NULL AS note FROM items WHERE id = 1", new QueryLimits(MaxRows: 10)));
+
+        Assert.Single(result.Rows);
+        Assert.Null(result.Rows[0][1]);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_TrailingSemicolonWithWhitespace_ReturnsAllRows()
+    {
+        var result = await _executor.ExecuteAsync(
+            new SqlQueryRequest("SELECT id FROM items WHERE id <= 3 ;  \n", new QueryLimits(MaxRows: 10)));
+
+        Assert.Equal(3, result.RowCount);
+        Assert.False(result.Truncated);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_CancelledToken_ThrowsCancelledByClient()
+    {
+        using var cts = new CancellationTokenSource();
+        await cts.CancelAsync();
+
+        var exception = await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            _executor.ExecuteAsync(new SqlQueryRequest("SELECT id FROM items"), cts.Token));
+
+        Assert.Contains("cancelled by the client", exception.Message);
+    }
+
     private sealed class ItemContextProvider(SqliteConnection connection) : IDbContextProvider
     {
         private readonly ItemContext _context = new(connection);
