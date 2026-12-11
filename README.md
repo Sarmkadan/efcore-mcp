@@ -171,7 +171,7 @@ The result is returned as a JSON text block. It is shown here pretty-printed. Ev
 | Tool | Parameters | Notes |
 | --- | --- | --- |
 | `query_sql` | `sql` (required), `maxRows` (default 100, max limited by `--max-rows`), `timeoutSeconds` (default 30, max 300) | Runs a single `SELECT` or `WITH ... SELECT`. Other statements are rejected. The `maxRows` argument is capped by the server's `--max-rows` setting. The SQL length is limited by `--max-query-length`. Only tables in schemas allowed by `--allowed-schemas` may be accessed. |
-| `query_entity` | `entityName` (required), `maxRows` (default 100, max limited by `--max-rows`), `skip`, `orderBy`, `orderDescending`, `filter`, `filterParameters`, `timeoutSeconds` (default 30, max 300) | Returns scalar properties only. The `maxRows` argument is capped by the server's `--max-rows` setting. Only entities in schemas allowed by `--allowed-schemas` may be accessed. See the known issues for `filter`. |
+| `query_entity` | `entityName` (required), `maxRows` (default 100, max limited by `--max-rows`), `skip`, `orderBy`, `orderDescending`, `filter`, `filterParameters`, `timeoutSeconds` (default 30, max 300) | Returns scalar properties only. The `maxRows` argument is capped by the server's `--max-rows` setting. Only entities in schemas allowed by `--allowed-schemas` may be accessed. |
 | `count_entity` | `entityName` (required) | Returns the row count. Only entities in schemas allowed by `--allowed-schemas` may be accessed. |
 | `explain_sql` | `sql` (required), `timeoutSeconds` (default 30, max 300) | Returns an execution plan without running the query. The SQL length is limited by `--max-query-length`. Only tables in schemas allowed by `--allowed-schemas` may be accessed. |
 
@@ -185,7 +185,6 @@ The server also exposes model, migration, and analysis tools, such as `describe_
 ### Known issues
 
 - **Dependencies of the target assembly are not resolved.** The server copies only the main DLL into a temporary folder and resolves dependencies only from that folder. An assembly that references an EF Core provider package, such as `Microsoft.EntityFrameworkCore.Sqlite`, fails with `FileNotFoundException`. Native libraries, such as SQLite's `e_sqlite3`, also fail to load. This means the sample above does not run end-to-end until the loader is fixed.
-- **`query_entity` `filter` is validated but not applied.** Filter expressions are checked for allowed properties and operators, but the query runs without them. Do not rely on `filter` yet.
 
 ## Migrations and model inspection
 

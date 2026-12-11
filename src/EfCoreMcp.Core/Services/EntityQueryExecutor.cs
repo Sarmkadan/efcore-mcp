@@ -17,19 +17,6 @@ public sealed class EntityQueryExecutor(IDbContextProvider contextProvider, IMod
     private const int MaxRetryAttempts = 3;
     private const int RetryDelayMilliseconds = 100;
 
-    // Whitelist of allowed comparison operators for dynamic filtering
-    private static readonly HashSet<string> AllowedComparisonOperators = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "==", "!=", "<", "<=", ">", ">=",
-        "Equals", "Contains", "StartsWith", "EndsWith"
-    };
-
-    // Whitelist of allowed logical operators for combining conditions
-    private static readonly HashSet<string> AllowedLogicalOperators = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "&&", "||", "and", "or"
-    };
-
     /// <summary>
     /// Executes an entity query with transient fault retry and cancellation support.
     /// </summary>
@@ -52,11 +39,10 @@ public sealed class EntityQueryExecutor(IDbContextProvider contextProvider, IMod
                 $"Property '{orderBy}' not found on entity '{request.EntityName}'. " +
                 $"Available properties: {string.Join(", ", entityType.GetProperties().Select(p => p.Name))}.");
 
-        // Validate and apply filter if provided
-        if (request.Filter is { } filter)
-        {
-            ValidateFilterExpression(filter, request.FilterParameters ?? new Dictionary<string, object>(), entityType);
-        }
+        // Parse the filter into an expression tree before any database work; unsupported syntax is rejected here
+        var predicate = request.Filter is { } filter
+            ? EntityFilterParser.Parse(filter, request.FilterParameters ?? new Dictionary<string, object>(), entityType)
+            : null;
 
         var take = request.Limits.MaxRows;
         var skip = Math.Max(request.Skip, 0);
@@ -72,7 +58,7 @@ public sealed class EntityQueryExecutor(IDbContextProvider contextProvider, IMod
             {
                 var task = (Task<List<object>>)FetchMethod
                     .MakeGenericMethod(entityType.ClrType)
-                    .Invoke(null, [ctx, request.OrderBy, request.OrderDescending, skip, take + 1, request.Filter, request.FilterParameters, innerCt])!;
+                    .Invoke(null, [ctx, request.OrderBy, request.OrderDescending, skip, take + 1, predicate, innerCt])!;
                 return await task;
             }, ct);
 
@@ -119,228 +105,6 @@ public sealed class EntityQueryExecutor(IDbContextProvider contextProvider, IMod
     /// <returns>The serialized value, or null when <paramref name="value"/> is null.</returns>
     private static object? SerializeCell(object? value, string? providerName) =>
         value is null ? null : ValueSerializer.Serialize(value, providerName);
-
-    /// <summary>
-    /// Validates a filter expression against potential injection attacks and invalid property names.
-    /// </summary>
-    /// <param name="filter">The filter expression to validate</param>
-    /// <param name="parameters">Filter parameters</param>
-    /// <param name="entityType">The entity type to validate against</param>
-    /// <exception cref="InvalidOperationException">Thrown when validation fails</exception>
-    private static void ValidateFilterExpression(string filter, IReadOnlyDictionary<string, object> parameters, IEntityType entityType)
-    {
-        if (string.IsNullOrWhiteSpace(filter))
-            throw new InvalidOperationException("Filter expression cannot be null or whitespace.");
-
-        // Normalize the filter by removing extra whitespace but preserving string literals
-        var normalizedFilter = filter.Trim();
-
-        // Check for empty filter after normalization
-        if (string.IsNullOrEmpty(normalizedFilter))
-            throw new InvalidOperationException("Filter expression cannot be empty after normalization.");
-
-        // Check for balanced parentheses
-        var parenCount = 0;
-        foreach (var c in normalizedFilter)
-        {
-            if (c == '(') parenCount++;
-            if (c == ')') parenCount--;
-        }
-        if (parenCount != 0)
-            throw new InvalidOperationException("Filter expression has unbalanced parentheses.");
-
-        // Check for balanced quotes
-        var quoteCount = 0;
-        var inString = false;
-        foreach (var c in normalizedFilter)
-        {
-            if (c == '\'')
-            {
-                quoteCount++;
-                inString = !inString;
-            }
-        }
-        if (quoteCount % 2 != 0)
-            throw new InvalidOperationException("Filter expression has unbalanced quotes.");
-
-        // Extract all property names from the filter expression
-        var propertyNames = ExtractPropertyNames(normalizedFilter);
-        var validProperties = entityType.GetProperties()
-            .Where(p => !p.IsShadowProperty())
-            .Select(p => p.Name)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-        // Validate each property name
-        var invalidProperties = new List<string>();
-        foreach (var propName in propertyNames)
-        {
-            if (!validProperties.Contains(propName))
-            {
-                invalidProperties.Add(propName);
-            }
-        }
-
-        if (invalidProperties.Count > 0)
-        {
-            var availableProps = string.Join(", ", validProperties.OrderBy(p => p, StringComparer.Ordinal));
-            throw new InvalidOperationException(
-                $"Invalid property name(s) in filter: {string.Join(", ", invalidProperties)}. " +
-                $"Available properties for entity '{entityType.Name}': {availableProps}.");
-        }
-
-        // Validate operators
-        var operators = ExtractOperators(normalizedFilter);
-        var invalidOperators = operators
-            .Where(op => !AllowedComparisonOperators.Contains(op) && !AllowedLogicalOperators.Contains(op))
-            .ToList();
-
-        if (invalidOperators.Count > 0)
-        {
-            throw new InvalidOperationException(
-                $"Invalid operator(s) in filter: {string.Join(", ", invalidOperators)}. " +
-                $"Allowed operators: {string.Join(", ", AllowedComparisonOperators.OrderBy(o => o, StringComparer.Ordinal))}.");
-        }
-
-        // Validate parameter references
-        var parameterReferences = ExtractParameterReferences(normalizedFilter);
-        var invalidParameterRefs = parameterReferences
-            .Where(paramRef => !parameters.ContainsKey(paramRef))
-            .ToList();
-
-        if (invalidParameterRefs.Count > 0)
-        {
-            throw new InvalidOperationException(
-                $"Filter references undefined parameter(s): {string.Join(", ", invalidParameterRefs)}. " +
-                $"Defined parameters: {string.Join(", ", parameters.Keys.OrderBy(k => k, StringComparer.Ordinal))}.");
-        }
-    }
-
-    /// <summary>
-    /// Extracts all property names from a filter expression.
-    /// </summary>
-    private static HashSet<string> ExtractPropertyNames(string filter)
-    {
-        var propertyNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var i = 0;
-        while (i < filter.Length)
-        {
-            // Skip whitespace and string literals
-            if (char.IsWhiteSpace(filter[i]))
-            {
-                i++;
-                continue;
-            }
-
-            if (filter[i] == '\'')
-            {
-                // Skip string literal
-                i++;
-                while (i < filter.Length && filter[i] != '\'') i++;
-                if (i < filter.Length) i++;
-                continue;
-            }
-
-            // Check for property access patterns: word characters, dots, or method calls
-            if (char.IsLetter(filter[i]) || filter[i] == '_')
-            {
-                var start = i;
-                while (i < filter.Length && (char.IsLetterOrDigit(filter[i]) || filter[i] == '_' || filter[i] == '.'))
-                {
-                    i++;
-                }
-                var word = filter[start..i];
-
-                // Only add if it looks like a property (not a method call with parentheses)
-                if (!word.Contains('(') && !word.Contains(')'))
-                {
-                    propertyNames.Add(word);
-                }
-            }
-            else
-            {
-                i++;
-            }
-        }
-        return propertyNames;
-    }
-
-    /// <summary>
-    /// Extracts all operators from a filter expression.
-    /// </summary>
-    private static HashSet<string> ExtractOperators(string filter)
-    {
-        var operators = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var i = 0;
-        while (i < filter.Length)
-        {
-            // Skip whitespace and string literals
-            if (char.IsWhiteSpace(filter[i]))
-            {
-                i++;
-                continue;
-            }
-
-            if (filter[i] == '\'')
-            {
-                // Skip string literal
-                i++;
-                while (i < filter.Length && filter[i] != '\'') i++;
-                if (i < filter.Length) i++;
-                continue;
-            }
-
-            // Check for multi-character operators
-            if (i + 1 < filter.Length)
-            {
-                var twoCharOp = filter[i..(i + 2)];
-                if (AllowedComparisonOperators.Contains(twoCharOp) || AllowedLogicalOperators.Contains(twoCharOp))
-                {
-                    operators.Add(twoCharOp);
-                    i += 2;
-                    continue;
-                }
-            }
-
-            // Check for single-character operators
-            if (AllowedComparisonOperators.Contains(filter[i].ToString()) || AllowedLogicalOperators.Contains(filter[i].ToString()))
-            {
-                operators.Add(filter[i].ToString());
-            }
-
-            i++;
-        }
-        return operators;
-    }
-
-    /// <summary>
-    /// Extracts all parameter references from a filter expression (e.g., @0, @param).
-    /// </summary>
-    private static HashSet<string> ExtractParameterReferences(string filter)
-    {
-        var parameters = new HashSet<string>();
-        var i = 0;
-        while (i < filter.Length)
-        {
-            if (filter[i] == '@')
-            {
-                var start = i + 1;
-                i++;
-                while (i < filter.Length && (char.IsLetterOrDigit(filter[i]) || filter[i] == '_'))
-                {
-                    i++;
-                }
-                if (i > start)
-                {
-                    parameters.Add(filter[start..i]);
-                }
-            }
-            else
-            {
-                i++;
-            }
-        }
-        return parameters;
-    }
 
     /// <summary>
     /// Counts entities with transient fault retry and cancellation support.
@@ -461,17 +225,13 @@ public sealed class EntityQueryExecutor(IDbContextProvider contextProvider, IMod
         bool descending,
         int skip,
         int take,
-        string? filter,
-        IReadOnlyDictionary<string, object>? filterParameters,
+        LambdaExpression? predicate,
         CancellationToken ct) where T : class
     {
         var query = ctx.Set<T>().AsNoTracking();
 
-        // Apply filter if provided
-        if (filter is not null && filterParameters is not null)
-        {
-            query = ApplyFilter(query, filter, filterParameters);
-        }
+        if (predicate is not null)
+            query = query.Where((Expression<Func<T, bool>>)predicate);
 
         // Apply ordering
         if (orderBy is not null)
@@ -484,30 +244,6 @@ public sealed class EntityQueryExecutor(IDbContextProvider contextProvider, IMod
 
         var items = await query.Skip(skip).Take(take).ToListAsync(ct);
         return [.. items.Cast<object>()];
-    }
-
-    /// <summary>
-    /// Applies a dynamic filter to the query using compiled expression trees.
-    /// </summary>
-    private static IQueryable<T> ApplyFilter<T>(IQueryable<T> query, string filter, IReadOnlyDictionary<string, object> parameters) where T : class
-    {
-        // This is a simplified implementation that uses EF Core's built-in support for parameterized queries
-        // In a real implementation, you might use System.Linq.Dynamic.Core or similar, but with proper validation
-
-        // For now, we'll use a parameterized approach that EF Core can safely handle
-        // The actual filter string is validated but not directly used in expression building to prevent injection
-
-        // Create parameter expressions for the query
-        var paramExpr = Expression.Parameter(typeof(T), "e");
-
-        // Build a simple where clause (in a real implementation, this would parse the filter expression)
-        // For safety, we only support simple property comparisons with parameters
-        // Example: "Name == @0" becomes e => e.Name == parameters["0"]
-
-        // This is a placeholder implementation - in production you would use a proper expression parser
-        // that builds the expression tree from the validated filter string
-
-        return query;
     }
 
     private static Task<long> CountCoreAsync<T>(DbContext ctx, CancellationToken ct) where T : class
