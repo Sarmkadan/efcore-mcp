@@ -15,8 +15,15 @@ public class RuntimeLimitGuardTests
         Entity("Log", "audit"),
         Entity("Lookup"));
 
+    private static readonly ModelDescriptor DboSecretModel = Model(
+        Entity("Account", "dbo"),
+        Entity("Users", "secret"));
+
     private static RuntimeLimitGuard Guard(RuntimeLimitsOptions? limits = null, ModelDescriptor? model = null) =>
         new(limits ?? new RuntimeLimitsOptions(), new StubIntrospector(model ?? SchemaModel));
+
+    private static RuntimeLimitGuard DboOnlyGuard() =>
+        new(new RuntimeLimitsOptions { AllowedSchemas = ["dbo"] }, new StubIntrospector(DboSecretModel));
 
     [Fact]
     public void Constructor_InvalidLimits_FailsFast()
@@ -136,6 +143,43 @@ public class RuntimeLimitGuardTests
     public void EnsureSqlSchemasAllowed_OnlyAllowedOrUnqualifiedNames_IsAccepted(string sql)
     {
         Guard(new RuntimeLimitsOptions { AllowedSchemas = ["sales"] }).EnsureSqlSchemasAllowed(sql);
+    }
+
+    [Theory]
+    [InlineData("SELECT * FROM secret.Users")]
+    [InlineData("SELECT * FROM [secret].[Users]")]
+    [InlineData("SELECT * FROM \"secret\".\"Users\"")]
+    [InlineData("SELECT * FROM secret .Users")]
+    [InlineData("SELECT * FROM db.secret.Users")]
+    [InlineData("SELECT * FROM [db].[secret].[Users]")]
+    [InlineData("SELECT * FROM \"db\".\"secret\".\"Users\"")]
+    [InlineData("SELECT a.Id FROM dbo.Account a JOIN secret.Users u ON u.Id = a.Id")]
+    public void EnsureSqlSchemasAllowed_DisallowedSchemaInAnyQualifier_IsRejected(string sql)
+    {
+        var ex = Assert.Throws<QueryRejectedException>(() => DboOnlyGuard().EnsureSqlSchemasAllowed(sql));
+
+        Assert.Equal(QueryRejectionCode.SchemaNotAllowed, ex.Code);
+        Assert.Contains("schema 'secret'", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("SELECT * FROM dbo.Users")]
+    [InlineData("SELECT u.Name FROM dbo.Account u")]
+    [InlineData("SELECT u.Name, u.Id FROM Account u")]
+    public void EnsureSqlSchemasAllowed_AllowedSchemaOrNonSchemaQualifier_IsAccepted(string sql)
+    {
+        DboOnlyGuard().EnsureSqlSchemasAllowed(sql);
+    }
+
+    [Fact]
+    public void EnsureSqlSchemasAllowed_SchemaNameOnlyInStringLiteral_IsRejectedConservatively()
+    {
+        // The check does not parse string literals, so a disallowed schema name inside one is still rejected.
+        // This is a deliberate false positive: failing closed is preferred over tokenizing SQL in a best-effort check.
+        var ex = Assert.Throws<QueryRejectedException>(() =>
+            DboOnlyGuard().EnsureSqlSchemasAllowed("SELECT 'secret.x' FROM dbo.Account"));
+
+        Assert.Equal(QueryRejectionCode.SchemaNotAllowed, ex.Code);
     }
 
     [Theory]

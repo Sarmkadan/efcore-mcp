@@ -38,7 +38,7 @@ public sealed partial class RuntimeLimitGuard : IRuntimeLimitGuard
         this.introspector = introspector;
     }
 
-    [GeneratedRegex(@"(?<![\w.])(?:\[([^\]]+)\]|""([^""]+)""|([A-Za-z_]\w*))\s*\.")]
+    [GeneratedRegex(@"(?<!\w)(?:\[([^\]]+)\]|""([^""]+)""|([A-Za-z_]\w*))\s*\.")]
     private static partial Regex SchemaQualifierPattern();
 
     /// <inheritdoc />
