@@ -39,9 +39,6 @@ public sealed class SqlQueryExecutor(IDbContextProvider contextProvider, ILogger
     /// </summary>
     public const int DefaultTimeoutSeconds = 30;
 
-    private const int MaxRetryAttempts = 3;
-    private const int RetryDelayMilliseconds = 100;
-
     /// <summary>
     /// Executes a SQL query with transient fault retry and cancellation support.
     /// </summary>
@@ -92,7 +89,7 @@ public sealed class SqlQueryExecutor(IDbContextProvider contextProvider, ILogger
             command.Transaction = readOnly.Transaction;
 
             // Execute with retry policy for transient errors
-            await using var reader = await ExecuteWithRetryAsync(
+            await using var reader = await TransientRetry.ExecuteAsync(
                 async innerCt => await command.ExecuteReaderAsync(innerCt),
                 ct);
 
@@ -128,14 +125,6 @@ public sealed class SqlQueryExecutor(IDbContextProvider contextProvider, ILogger
             }
             throw;
         }
-        catch (Exception ex) when (IsTransientError(ex))
-        {
-            // Wrap transient errors after retry attempts
-            throw new Exception(
-                $"Transient error occurred after {MaxRetryAttempts} retry attempts. " +
-                $"Please try again. Error: {GetErrorMessage(ex)}",
-                ex);
-        }
         finally
         {
             // Close only what this method opened; a connection that was already open belongs to the caller.
@@ -169,97 +158,6 @@ public sealed class SqlQueryExecutor(IDbContextProvider contextProvider, ILogger
             if (openedHere)
                 await connection.CloseAsync();
         }
-    }
-
-    /// <summary>
-    /// Executes a database operation with retry logic for transient errors.
-    /// </summary>
-    /// <typeparam name="T">The return type of the operation</typeparam>
-    /// <param name="operation">The database operation to execute</param>
-    /// <param name="ct">Cancellation token</param>
-    /// <returns>The result of the operation</returns>
-    /// <exception cref="OperationCanceledException">Thrown when cancellation is requested</exception>
-    /// <exception cref="TimeoutException">Thrown when operation times out</exception>
-    private async Task<T> ExecuteWithRetryAsync<T>(
-        Func<CancellationToken, Task<T>> operation,
-        CancellationToken ct) where T : class
-    {
-        var attempt = 0;
-        var lastException = (Exception?)null;
-
-        while (true)
-        {
-            // Check cancellation before each attempt
-            ct.ThrowIfCancellationRequested();
-
-            try
-            {
-                return await operation(ct);
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception ex) when (IsTransientError(ex))
-            {
-                attempt++;
-                lastException = ex;
-
-                if (attempt >= MaxRetryAttempts)
-                {
-                    throw new Exception(
-                        $"Transient error occurred after {MaxRetryAttempts} retry attempts. " +
-                        $"Error: {GetErrorMessage(ex)}",
-                        ex);
-                }
-
-                // Delay before retry, but respect cancellation
-                try
-                {
-                    await Task.Delay(RetryDelayMilliseconds, ct);
-                }
-                catch (OperationCanceledException)
-                {
-                    throw;
-                }
-            }
-        }
-    }
-
-    /// <summary>
-    /// Determines if an exception is transient (retryable).
-    /// This checks for common transient error patterns in exception messages.
-    /// </summary>
-    /// <param name="ex">The exception to check</param>
-    /// <returns>True if the error is transient; otherwise false</returns>
-    internal static bool IsTransientError(Exception ex)
-    {
-        if (ex is OperationCanceledException)
-            return false;
-
-        var message = ex.Message.ToLowerInvariant();
-
-        // Common transient error patterns
-        return message.Contains("timeout") ||
-               message.Contains("deadlock") ||
-               message.Contains("network") ||
-               message.Contains("connection") ||
-               message.Contains("server busy") ||
-               message.Contains("resource") ||
-               message.Contains("temporarily") ||
-               message.Contains("retry") ||
-               message.Contains("unavailable");
-    }
-
-    /// <summary>
-    /// Extracts a user-friendly error message from an exception.
-    /// </summary>
-    /// <param name="ex">The exception</param>
-    /// <returns>User-friendly error message</returns>
-    internal static string GetErrorMessage(Exception ex)
-    {
-        return ex.Message.Split(new[] { '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries)
-            .FirstOrDefault()?.Trim() ?? ex.Message;
     }
 
     /// <summary>

@@ -14,9 +14,6 @@ namespace EfCoreMcp.Core.Services;
 /// </summary>
 public sealed class EntityQueryExecutor(IDbContextProvider contextProvider, IModelIntrospector introspector) : IEntityQueryExecutor
 {
-    private const int MaxRetryAttempts = 3;
-    private const int RetryDelayMilliseconds = 100;
-
     /// <summary>
     /// Executes an entity query with transient fault retry and cancellation support.
     /// </summary>
@@ -54,7 +51,7 @@ public sealed class EntityQueryExecutor(IDbContextProvider contextProvider, IMod
         try
         {
             // Execute with retry policy for transient errors
-            var items = await ExecuteWithRetryAsync(async innerCt =>
+            var items = await TransientRetry.ExecuteAsync(async innerCt =>
             {
                 var task = (Task<List<object>>)FetchMethod
                     .MakeGenericMethod(entityType.ClrType)
@@ -86,14 +83,6 @@ public sealed class EntityQueryExecutor(IDbContextProvider contextProvider, IMod
                 throw new OperationCanceledException("Entity query execution was cancelled by the client.");
             }
             throw;
-        }
-        catch (Exception ex) when (SqlQueryExecutor.IsTransientError(ex))
-        {
-            // Wrap transient errors after retry attempts
-            throw new Exception(
-                $"Transient error occurred after {MaxRetryAttempts} retry attempts. " +
-                $"Please try again. Error: {SqlQueryExecutor.GetErrorMessage(ex)}",
-                ex);
         }
     }
 
@@ -129,7 +118,7 @@ public sealed class EntityQueryExecutor(IDbContextProvider contextProvider, IMod
         try
         {
             // Execute with retry policy for transient errors
-            return await ExecuteWithRetryAsync(async innerCt =>
+            return await TransientRetry.ExecuteAsync(async innerCt =>
             {
                 var task = (Task<long>)CountMethod.MakeGenericMethod(ResolveEntityType(entityName).ClrType)
                     .Invoke(null, [ctx, innerCt])!;
@@ -144,67 +133,6 @@ public sealed class EntityQueryExecutor(IDbContextProvider contextProvider, IMod
                 throw new OperationCanceledException("Entity count operation was cancelled by the client.");
             }
             throw;
-        }
-        catch (Exception ex) when (SqlQueryExecutor.IsTransientError(ex))
-        {
-            // Wrap transient errors after retry attempts
-            throw new Exception(
-                $"Transient error occurred after {MaxRetryAttempts} retry attempts. " +
-                $"Please try again. Error: {SqlQueryExecutor.GetErrorMessage(ex)}",
-                ex);
-        }
-    }
-
-    /// <summary>
-    /// Executes a database operation with retry logic for transient errors.
-    /// </summary>
-    /// <typeparam name="T">The return type of the operation</typeparam>
-    /// <param name="operation">The database operation to execute</param>
-    /// <param name="ct">Cancellation token</param>
-    /// <returns>The result of the operation</returns>
-    /// <exception cref="OperationCanceledException">Thrown when cancellation is requested</exception>
-    /// <exception cref="TimeoutException">Thrown when operation times out</exception>
-    private async Task<T> ExecuteWithRetryAsync<T>(Func<CancellationToken, Task<T>> operation, CancellationToken ct) where T : notnull
-    {
-        var attempt = 0;
-        var lastException = (Exception?)null;
-
-        while (true)
-        {
-            // Check cancellation before each attempt
-            ct.ThrowIfCancellationRequested();
-
-            try
-            {
-                return await operation(ct);
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception ex) when (SqlQueryExecutor.IsTransientError(ex))
-            {
-                attempt++;
-                lastException = ex;
-
-                if (attempt >= MaxRetryAttempts)
-                {
-                    throw new Exception(
-                        $"Transient error occurred after {MaxRetryAttempts} retry attempts. " +
-                        $"Error: {SqlQueryExecutor.GetErrorMessage(ex)}",
-                        ex);
-                }
-
-                // Delay before retry, but respect cancellation
-                try
-                {
-                    await Task.Delay(RetryDelayMilliseconds, ct);
-                }
-                catch (OperationCanceledException)
-                {
-                    throw;
-                }
-            }
         }
     }
 

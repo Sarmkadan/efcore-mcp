@@ -246,6 +246,16 @@ public sealed class SqlQueryExecutorTests : IDisposable
     }
 
     [Fact]
+    public async Task ExecuteAsync_PermanentErrorMentioningConnection_ThrowsProviderExceptionWithoutRetryOrWrap()
+    {
+        // "connection" in the text used to trigger retries; SQLite reports this as SQLITE_ERROR, which is permanent.
+        var exception = await Assert.ThrowsAsync<SqliteException>(() =>
+            _executor.ExecuteAsync(new SqlQueryRequest("SELECT id FROM connection_log")));
+
+        Assert.Contains("no such table", exception.Message);
+    }
+
+    [Fact]
     public async Task ExecuteUnvalidatedNonQueryAsync_Update_FailsWithReadOnlyError()
     {
         // Bypasses SqlGuard on purpose: only the provider-level read-only mode should stop the write.
