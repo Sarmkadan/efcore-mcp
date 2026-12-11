@@ -1,6 +1,7 @@
 using EfCoreMcp;
 using EfCoreMcp.Core.Abstractions;
 using EfCoreMcp.Core.Services;
+using EfCoreMcp.Tools;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -23,5 +24,6 @@ builder.Services.AddSingleton<IRelationshipAnalyzer, RelationshipAnalyzer>();
 builder.Services
     .AddMcpServer()
     .WithStdioServerTransport()
-    .WithToolsFromAssembly();
+    .WithToolsFromAssembly()
+    .WithRequestFilters(filters => filters.AddCallToolFilter(RedactingCallToolFilter.Create(new ConnectionSecretRedactor(cli.Connection))));
 await builder.Build().RunAsync();
