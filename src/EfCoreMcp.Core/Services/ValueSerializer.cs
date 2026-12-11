@@ -170,11 +170,19 @@ public static class ValueSerializer
     }
 
     /// <summary>
-    /// Serializes an enumerable with size limit.
+    /// Serializes an enumerable with size limit. Reads at most MaxCollectionSize + 1 items, so an unbounded sequence terminates.
     /// </summary>
     private static string SerializeEnumerable(IEnumerable<object?> enumerable)
     {
-        var list = enumerable.ToList();
+        var list = new List<object?>();
+        foreach (var item in enumerable)
+        {
+            list.Add(item);
+            if (list.Count > MaxCollectionSize)
+            {
+                break;
+            }
+        }
 
         if (list.Count == 0)
         {
@@ -183,7 +191,11 @@ public static class ValueSerializer
 
         if (list.Count > MaxCollectionSize)
         {
-            return $"[{list.Count} items]...";
+            // A non-generic ICollection reports its exact size without enumeration; a lazy sequence is only known to be at least MaxCollectionSize + 1 long.
+            var total = enumerable is System.Collections.ICollection collection
+                ? collection.Count.ToString(CultureInfo.InvariantCulture)
+                : (MaxCollectionSize + 1).ToString(CultureInfo.InvariantCulture) + "+";
+            return $"[{total} items]...";
         }
 
         var items = new List<string>();
